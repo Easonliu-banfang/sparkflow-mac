@@ -1,0 +1,23 @@
+# 本机运行数据，绝不提交
+config.json
+usersData.json
+webui_settings.json
+*.lock
+*.bak-*
+*.bak
+
+state/
+logs/
+.DS_Store
+
+# Python / 构建缓存
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+native/.build/
+.build/
+
+# 虚拟环境与浏览器
+venv/
+ms-playwright/

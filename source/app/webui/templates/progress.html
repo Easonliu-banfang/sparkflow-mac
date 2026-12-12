@@ -1,0 +1,352 @@
+{% extends "base.html" %}
+
+{% block nav_key %}progress{% endblock %}
+{% block page_key %}progress{% endblock %}
+{% block title %}执行进度{% endblock %}
+
+{% block eyebrow %}
+<span>{{ ops.send_console.nowDisplay or "" }}</span>
+<span class="live" data-progress-live>{% if progress.running %}运行中{% else %}待命{% endif %}</span>
+{% endblock %}
+{% block page_title %}执行进度{% endblock %}
+{% block page_sub %}<p class="page-sub">发送任务的实时阶段与历史运行记录。数据来源：运行锁、发送日志与运行报告。</p>{% endblock %}
+
+{% block content %}
+<div data-progress-root data-progress-api="/api/task-progress">
+
+  <div class="status-banner info" data-daemon-banner {% if not (auto_daemon and auto_daemon.alive) %}hidden{% endif %}>
+    <strong>
+      <i data-lucide="activity"></i>
+      <span data-daemon-text>
+        {% if auto_daemon and auto_daemon.alive %}
+        智能回复 · 实时监听中（PID {{ auto_daemon.pid }}，{{ auto_daemon.status or "运行中" }}，上次扫描 {{ auto_daemon.lastScanDisplay or "—" }}）
+        {% endif %}
+      </span>
+    </strong>
+    <a href="/auto-reply">监听设置</a>
+  </div>
+
+  <div class="status-banner {% if progress.running %}warning{% else %}info{% endif %}" data-progress-banner>
+    <strong>
+      <i data-lucide="{% if progress.running %}loader-circle{% else %}activity{% endif %}"></i>
+      <span data-progress-banner-text>
+        {% if progress.running %}
+        {{ progress.channelLabel }}正在执行{% if progress.account %} · 账号 {{ progress.account }}{% endif %}{% if progress.target %} · 目标 {{ progress.target }}{% endif %}
+        {% else %}
+        当前没有发送任务{% if ops.next_trigger_display %} · 下一次自动触发 {{ ops.next_trigger_display }}{% endif %}
+        {% endif %}
+      </span>
+    </strong>
+  </div>
+
+  <section class="card progress-card" data-live-card {% if not progress.running %}hidden{% endif %}>
+    <div class="card-head">
+      <div>
+        <h2><i data-lucide="activity"></i><span data-live-channel>发送任务</span></h2>
+        <p data-live-note>按阶段推进，每一步都会写入运行日志。</p>
+      </div>
+      <span class="pill warning" data-live-pill>执行中</span>
+    </div>
+
+    <div class="run-meta">
+      <span>通道 <b data-live-channel-meta>—</b></span>
+      <span>账号 <b data-live-account>—</b></span>
+      <span>目标 <b data-live-target>—</b></span>
+      <span>当前阶段 <b data-live-stage>—</b></span>
+      <span>步骤 <b data-live-stepcount>—</b></span>
+      <span>已运行 <b data-live-elapsed>00:00</b></span>
+      <span>进程 <b data-live-pid>—</b></span>
+    </div>
+
+    <div class="live-grid">
+      <ol class="stage-list" data-live-steps></ol>
+      <div class="event-panel">
+        <div class="event-head">事件流 <span class="muted">最近 12 条</span></div>
+        <ul class="event-list" data-live-events></ul>
+      </div>
+    </div>
+  </section>
+
+  {% set in_progress = progress.inProgress or [] %}
+  <div class="section-head">
+    <div>
+      <h2>进行中</h2>
+      <p>系统一检测到的新消息，按发起时间从早到晚排队回复。</p>
+    </div>
+  </div>
+
+  <div class="card result-card" data-inprogress-card>
+    {% if in_progress and not auto_daemon.alive %}
+    <p class="muted compact" data-inprogress-hint style="padding: 12px 16px 0">监听未运行，这些会话会在你点击「启动监听」后按顺序处理。</p>
+    {% else %}
+    <p class="muted compact" data-inprogress-hint style="padding: 12px 16px 0" hidden>监听未运行，这些会话会在你点击「启动监听」后按顺序处理。</p>
+    {% endif %}
+    <table class="result-table history-table">
+      <thead>
+        <tr>
+          <th>抖音账号</th>
+          <th>目标会话</th>
+          <th>发起时间</th>
+          <th>状态</th>
+        </tr>
+      </thead>
+      <tbody data-inprogress-rows>
+        {% for item in in_progress %}
+        <tr>
+          <td>{{ item.account or "—" }}</td>
+          <td class="result-target">{{ item.name }}</td>
+          <td class="num">{{ item.startedDisplay }}</td>
+          <td>
+            <span class="status-chip {{ item.chipClass }}">{{ item.label }}{% if item.status == 'retrying' and item.attempts > 0 %}（第 {{ item.attempts }} 次）{% endif %}</span>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="result-empty">当前没有进行中的回复任务。</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section-head">
+    <div>
+      <h2>运行历史</h2>
+      <p>按结束时间倒序，每个目标一行。</p>
+    </div>
+  </div>
+
+  <div class="card result-card">
+    <table class="result-table history-table">
+      <thead>
+        <tr>
+          <th>完成时间</th>
+          <th>通道</th>
+          <th>抖音账号</th>
+          <th>目标会话</th>
+          <th>结果</th>
+          <th>回复内容</th>
+          <th class="num-col">耗时</th>
+        </tr>
+      </thead>
+      <tbody data-history-rows>
+        {% set any_row = false %}
+        {% for item in progress.history %}
+          {% if item.rows %}
+            {% for row in item.rows %}
+              {% set any_row = true %}
+              <tr>
+                <td class="num">{{ row.finishedDisplay or item.finishedDisplay }}</td>
+                <td>{{ item.channelLabel }}</td>
+                <td>{{ row.account or item.account or "—" }}</td>
+                <td class="result-target">{{ row.name }}</td>
+                <td>
+                  <span class="status-chip {% if row.tone == 'ok' %}success{% elif row.tone == 'weak' %}warning{% elif row.tone == 'bad' %}danger{% endif %}">{{ row.label }}</span>
+                </td>
+                <td class="result-reason">{{ row.content or "—" }}</td>
+                <td class="num-col">
+                  {% set secs = row.durationSeconds or 0 %}
+                  {% if not secs %}—{% elif secs >= 60 %}{{ secs // 60 }} 分 {{ "%02d"|format((secs % 60)|int) }} 秒{% elif secs is number and secs != secs|int %}{{ secs }} 秒{% else %}{{ secs|int }} 秒{% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          {% else %}
+            {% set any_row = true %}
+            <tr>
+              <td class="num">{{ item.finishedDisplay }}</td>
+              <td>{{ item.channelLabel }}</td>
+              <td>{{ item.account or "—" }}</td>
+              <td class="result-target">—</td>
+              <td>
+                <span class="status-chip {% if item.tone == 'ok' %}success{% elif item.tone == 'bad' %}danger{% endif %}">{{ item.statusLabel }}</span>
+              </td>
+              <td class="result-reason">—</td>
+              <td class="num-col">
+                {% if item.durationSeconds >= 60 %}{{ item.durationSeconds // 60 }} 分 {{ "%02d"|format(item.durationSeconds % 60) }} 秒{% else %}{{ item.durationSeconds }} 秒{% endif %}
+              </td>
+            </tr>
+          {% endif %}
+        {% endfor %}
+        {% if not any_row %}
+        <tr>
+          <td colspan="7" class="result-empty">尚无历史运行记录。触发一次发送后，这里会按目标逐条列出。</td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    (() => {
+      const root = document.querySelector("[data-progress-root]");
+      if (!root) return;
+      const api = root.dataset.progressApi || "/api/task-progress";
+
+      const $ = (name) => root.querySelector("[data-" + name + "]");
+      const banner = $("progress-banner");
+      const bannerText = $("progress-banner-text");
+      const liveCard = $("live-card");
+      const liveChannel = $("live-channel");
+      const liveNote = $("live-note");
+      const liveChannelMeta = $("live-channel-meta");
+      const liveAccount = $("live-account");
+      const liveTarget = $("live-target");
+      const liveStage = $("live-stage");
+      const liveStepCount = $("live-stepcount");
+      const liveElapsed = $("live-elapsed");
+      const livePid = $("live-pid");
+      const liveSteps = $("live-steps");
+      const liveEvents = $("live-events");
+      const livePill = $("live-pill");
+      const liveBadge = $("progress-live");
+      const historyRows = $("history-rows");
+      const inProgressRows = $("inprogress-rows");
+
+      const esc = (value) => String(value == null ? "" : value)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+      const chipClass = (tone) => tone === "ok" ? "success" : tone === "weak" ? "warning" : tone === "bad" ? "danger" : "";
+      const duration = (seconds) => {
+        const value = Number(seconds) || 0;
+        if (value >= 60) return Math.floor(value / 60) + " 分 " + String(value % 60).padStart(2, "0") + " 秒";
+        return value + " 秒";
+      };
+      const clock = (seconds) => {
+        const value = Math.max(0, Number(seconds) || 0);
+        return String(Math.floor(value / 60)).padStart(2, "0") + ":" + String(value % 60).padStart(2, "0");
+      };
+
+      const renderSteps = (steps) => {
+        liveSteps.innerHTML = (steps || []).map((step) => {
+          const index = String((step.index || 0) + 1).padStart(2, "0");
+          return '<li class="stage-item is-' + esc(step.state) + '">'
+            + '<span class="stage-no">' + index + '</span>'
+            + '<span class="stage-body"><span class="stage-name">' + esc(step.label) + '</span>'
+            + '<span class="stage-hint">' + esc(step.hint || "") + '</span></span>'
+            + '<span class="stage-state">' + esc(step.stateLabel || "") + '</span></li>';
+        }).join("");
+      };
+
+      const renderEvents = (lines) => {
+        const items = (lines || []).map((line) => {
+          const item = line && typeof line === "object" ? line : { time: "", text: String(line || "") };
+          return '<li class="event-item"><span class="event-time">' + esc(item.time) + '</span><span>' + esc(item.text) + '</span></li>';
+        });
+        liveEvents.innerHTML = items.length ? items.join("") : '<li class="event-item"><span class="event-time">—</span><span>等待首条执行日志</span></li>';
+      };
+
+      const renderHistory = (history) => {
+        const rows = [];
+        (history || []).forEach((item) => {
+          const list = (item && item.rows) || [];
+          if (!list.length) {
+            rows.push(
+              '<tr><td class="num">' + esc(item.finishedDisplay) + '</td>'
+              + '<td>' + esc(item.channelLabel) + '</td>'
+              + '<td>' + esc(item.account || "—") + '</td>'
+              + '<td class="result-target">—</td>'
+              + '<td><span class="status-chip ' + chipClass(item.tone) + '">' + esc(item.statusLabel) + '</span></td>'
+              + '<td class="result-reason">—</td>'
+              + '<td class="num-col">' + duration(item.durationSeconds) + '</td></tr>'
+            );
+            return;
+          }
+          list.forEach((row) => {
+            rows.push(
+              '<tr><td class="num">' + esc(row.finishedDisplay || item.finishedDisplay) + '</td>'
+              + '<td>' + esc(item.channelLabel) + '</td>'
+              + '<td>' + esc(row.account || item.account || "—") + '</td>'
+              + '<td class="result-target">' + esc(row.name) + '</td>'
+              + '<td><span class="status-chip ' + chipClass(row.tone) + '">' + esc(row.label) + '</span></td>'
+              + '<td class="result-reason">' + esc(row.content || "—") + '</td>'
+              + '<td class="num-col">' + duration(row.durationSeconds) + '</td></tr>'
+            );
+          });
+        });
+        historyRows.innerHTML = rows.length ? rows.join("") : '<tr><td colspan="7" class="result-empty">尚无历史运行记录。触发一次发送后，这里会按目标逐条列出。</td></tr>';
+      };
+
+      const renderInProgress = (items, daemonAlive) => {
+        const rows = (items || []).map((item) => {
+          const retry = (item.status === "retrying" && Number(item.attempts) > 0)
+            ? "（第 " + item.attempts + " 次）" : "";
+          return '<tr><td>' + esc(item.account || "—") + '</td>'
+            + '<td class="result-target">' + esc(item.name) + '</td>'
+            + '<td class="num">' + esc(item.startedDisplay) + '</td>'
+            + '<td><span class="status-chip ' + esc(item.chipClass || "") + '">' + esc(item.label) + retry + '</span></td></tr>';
+        });
+        inProgressRows.innerHTML = rows.length ? rows.join("") : '<tr><td colspan="4" class="result-empty">当前没有进行中的回复任务。</td></tr>';
+        const hint = $("inprogress-hint");
+        if (hint) hint.hidden = !(rows.length && !daemonAlive);
+      };
+
+      let wasRunning = null;
+      let reloading = false;
+      const idleText = (bannerText && bannerText.textContent || "").trim();
+
+      const apply = (data) => {
+        const running = Boolean(data.running);
+        liveCard.hidden = !running;
+        if (liveChannel) liveChannel.textContent = data.channelLabel || "发送任务";
+        if (liveNote) liveNote.textContent = data.note || "按阶段推进，每一步都会写入运行日志。";
+        if (liveChannelMeta) liveChannelMeta.textContent = data.channelLabel || "—";
+        if (liveAccount) liveAccount.textContent = data.account || "—";
+        if (liveTarget) liveTarget.textContent = data.target || "—";
+        if (livePid) livePid.textContent = data.pid || "—";
+        if (liveBadge) liveBadge.textContent = running ? "运行中" : "待命";
+
+        const active = (data.steps || []).find((step) => step.state === "active");
+        if (liveStage) liveStage.textContent = active ? active.label : (running ? "启动中" : "—");
+        if (liveElapsed) liveElapsed.textContent = clock(data.ageSeconds);
+        if (liveStepCount) liveStepCount.textContent = data.stepTotal ? (data.stepCurrent + "/" + data.stepTotal) : "—";
+        if (livePill) livePill.textContent = running ? "执行中" : "已结束";
+        renderSteps(data.steps || []);
+        renderEvents(data.timeline || []);
+        renderHistory(data.history || []);
+        renderInProgress(data.inProgress || [], Boolean(data.daemon && data.daemon.alive));
+
+        if (banner) banner.className = "status-banner " + (running ? "warning" : "info");
+        if (bannerText) {
+          if (running) {
+            bannerText.textContent = data.stage
+              ? ((data.channelLabel || "发送任务") + "正在执行"
+                + (data.account ? " · 账号 " + data.account : "")
+                + (data.target ? " · 目标 " + data.target : ""))
+              : "发送任务启动中，等待首条执行日志";
+          } else {
+            bannerText.textContent = idleText || "当前没有发送任务";
+          }
+        }
+
+        const daemonBanner = root.querySelector("[data-daemon-banner]");
+        const daemonText = root.querySelector("[data-daemon-text]");
+        if (daemonBanner && daemonText) {
+          const daemon = data.daemon || {};
+          daemonBanner.hidden = !daemon.alive;
+          if (daemon.alive) {
+            const scanned = daemon.lastScanDisplay || "—";
+            daemonText.textContent = "智能回复 · 实时监听中（PID " + daemon.pid + "，" + (daemon.status || "运行中")
+              + "，上次扫描 " + scanned + (daemon.current ? "，正在回复 " + daemon.current : "") + "）";
+          }
+        }
+
+        if (wasRunning === true && !running && !reloading) {
+          reloading = true;
+          window.setTimeout(() => window.location.reload(), 1200);
+        }
+        wasRunning = running;
+      };
+
+      const poll = async () => {
+        if (document.hidden) return;
+        try {
+          const response = await fetch(api, { headers: { Accept: "application/json" }, credentials: "same-origin" });
+          if (!response.ok) return;
+          apply(await response.json());
+        } catch (error) { /* 忽略 */ }
+      };
+
+      poll();
+      window.setInterval(poll, 2000);
+    })();
+  </script>
+</div>
+{% endblock %}

@@ -1,0 +1,380 @@
+{% extends "base.html" %}
+
+{% block nav_key %}send_settings{% endblock %}
+{% block page_key %}send_settings{% endblock %}
+{% block title %}发送设置{% endblock %}
+
+{% block page_title %}发送设置{% endblock %}
+{% block page_sub %}<p class="page-sub">每个抖音账号一块，各自配置好友续火花与群聊保活的发送对象、发送内容和发送时间。</p>{% endblock %}
+
+{% block content %}
+<div class="settings-layout">
+  <nav class="settings-nav" aria-label="按账号查看">
+    <p class="settings-nav-title">账号</p>
+    {% for block in account_blocks %}
+    <a href="#account-{{ block.unique_id }}" class="settings-nav-account">
+      <span class="nav-avatar">{{ block.username[:1] }}{% if block.avatar %}<img src="{{ block.avatar }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+      <span class="nav-account-name">{{ block.username }}</span>
+      {% if not block.enabled %}<span class="nav-badge">停用</span>{% endif %}
+    </a>
+    {% endfor %}
+  </nav>
+
+  <div>
+    {% if not account_blocks %}
+    <section class="card settings-section">
+      <p class="notice-inline">
+        <i data-lucide="info"></i>
+        <span>还没有启用的账号，请先前往 <a href="/login-workspace">扫码登录</a>。</span>
+      </p>
+    </section>
+    {% endif %}
+
+    {% for block in account_blocks %}
+    {% set uid = block.unique_id %}
+    <section class="card settings-section account-section" id="account-{{ uid }}" data-keep-open>
+      <div class="card-head">
+        <div class="account-head">
+          <span class="account-avatar">{{ block.username[:1] }}{% if block.avatar %}<img src="{{ block.avatar }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+          <div>
+            <h2>{{ block.username }}</h2>
+            <p class="account-meta">
+              {% if block.enabled %}<span class="pill">已启用</span>{% else %}<span class="pill warning">已停用</span>{% endif %}
+              <span class="account-meta-item">
+                {% if block.friends_updated_at %}好友列表更新于 {{ dt_label(block.friends_updated_at) }}{% else %}尚未读取好友列表{% endif %}
+              </span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= 好友续火花 ================= -->
+      <div class="channel-head">
+        <div class="channel-head-copy">
+          <h3><i data-lucide="flame"></i>好友续火花</h3>
+          <p>向选定的好友每日发送一条消息，维持聊天火花。</p>
+        </div>
+        <div class="channel-actions">
+          <form
+            method="post"
+            action="/accounts/{{ uid }}/friends/test"
+            data-confirm-title="测试好友续火花"
+            data-confirm="将立即给「{{ block.username }}」的全部目标好友真实发送一条消息，今天已发送过的也会重发。确认继续？"
+            data-confirm-accept="确认发送"
+          >
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="button button-quiet button-sm" type="submit">
+              <i data-lucide="play"></i><span>测试发送</span>
+            </button>
+          </form>
+          <form method="post" action="/accounts/{{ uid }}/streak-toggle" data-switch-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="enabled" value="{% if block.streak_enabled %}on{% endif %}" data-switch-value>
+            <button
+              type="button"
+              class="switch{% if block.streak_enabled %} is-on{% endif %}"
+              role="switch"
+              aria-checked="{{ 'true' if block.streak_enabled else 'false' }}"
+              aria-label="好友续火花{% if block.streak_enabled %}已开启{% else %}已关闭{% endif %}，点击切换"
+              data-switch-name="好友续火花"
+              data-switch
+              {% if not block.enabled %}disabled title="账号已停用，请先在「账号与登录」启用"{% endif %}
+            >
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </form>
+          <span class="switch-status" data-switch-status></span>
+        </div>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">1</span>发送对象</h4>
+        <form method="post" action="/accounts/{{ uid }}/update" class="form-stack" data-autosave>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="username" value="{{ block.username }}">
+          <input type="hidden" name="enabled" value="{% if block.enabled %}on{% endif %}">
+          <div
+            class="friend-picker"
+            data-account-id="{{ uid }}"
+            data-refresh-url="/accounts/{{ uid }}/friends/refresh"
+            data-csrf-token="{{ csrf_token }}"
+          >
+            <div class="friend-picker-toolbar">
+              <div>
+                <strong>目标好友</strong>
+                <p class="friend-picker-status">
+                  {% if block.friends_updated_at %}好友列表更新于 {{ dt_label(block.friends_updated_at) }}{% if cache_age_label(block.friends_updated_at) %}（{{ cache_age_label(block.friends_updated_at) }}）{% endif %}{% else %}尚未读取好友列表{% endif %}
+                </p>
+              </div>
+              <button class="button button-quiet button-sm friend-refresh-button" type="button">
+                <i data-lucide="refresh-cw"></i><span>刷新好友列表</span>
+              </button>
+            </div>
+            <input class="friend-search-input" type="search" placeholder="搜索好友昵称" aria-label="搜索好友">
+            <p class="friend-picker-summary">已选 0 人</p>
+            <div class="friend-picker-list"></div>
+            <script type="application/json" id="friends-cache-{{ uid }}">{{ block.friends_cache|default([], true)|tojson }}</script>
+            <script type="application/json" id="selected-targets-{{ uid }}">{{ block.targets|default([], true)|tojson }}</script>
+            <script type="application/json" id="avatar-urls-{{ uid }}">{{ block.avatars|default({}, true)|tojson }}</script>
+          </div>
+          <input
+            type="hidden"
+            class="targets-textarea"
+            name="targets"
+            value="{{ block.targets|default([], true)|join('\n') }}"
+          >
+        </form>
+      </div>
+
+      {% set _needs_setup = (not block.send.messageVariants) or (not block.send_window_start) %}
+      {% if _needs_setup %}
+      <p class="notice-inline warning">
+        <i data-lucide="triangle-alert"></i>
+        <span>
+          {% if not block.send.messageVariants %}还没添加续火花的消息内容{% endif %}
+          {% if not block.send.messageVariants and not block.send_window_start %}、{% endif %}
+          {% if not block.send_window_start %}还没设置续火花的发送时间{% endif %}
+          —— 配好之后这个账号的续火花才会自动发。
+        </span>
+      </p>
+      {% endif %}
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">2</span>发送内容与节奏</h4>
+        <form method="post" action="/accounts/{{ uid }}/send-strategy" class="form-stack" data-autosave>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field">
+            <span>消息列表</span>
+            <div
+              class="variant-editor"
+              data-variant-editor
+              data-emoji-names="{{ chat_emoji_names|default([], true)|join(',') }}"
+            >
+              <div class="variant-list" data-variant-list></div>
+              <div class="variant-empty" data-variant-empty hidden>
+                还没有内容。加一条文字，或者直接发个表情。
+              </div>
+              <div class="variant-toolbar">
+                <button type="button" class="variant-add" data-add-text>
+                  <i data-lucide="type"></i><span>加文字</span>
+                </button>
+                <button type="button" class="variant-add is-emoji" data-add-emoji aria-expanded="false">
+                  <i data-lucide="smile-plus"></i><span>加表情</span>
+                </button>
+                <span class="variant-count" data-variant-count></span>
+              </div>
+              <div class="variant-tray" data-variant-tray hidden>
+                <div class="variant-tray-head">
+                  <span data-tray-title>选一个表情</span>
+                  <button type="button" class="variant-tray-close" data-tray-close aria-label="收起">✕</button>
+                </div>
+                <div class="variant-tray-grid" data-tray-grid></div>
+                <label class="variant-tray-custom">
+                  <span>自定义</span>
+                  <input type="text" maxlength="16" placeholder="表情名字，例如 续火花" data-tray-custom>
+                </label>
+              </div>
+              <p class="variant-hint">
+                每行一条，每次随机选一条发出。表情是「点一下就发出去」的贴纸，和文字一样能续火花。
+              </p>
+            </div>
+            <textarea name="messageVariants" rows="4" data-variant-value hidden>{{ (block.send.messageVariants or [])|join('\n') }}</textarea>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>消息最短间隔（秒）</span>
+              <input type="number" name="messageIntervalSecondsMin" min="0" max="600" value="{{ block.send.messageIntervalSecondsMin|default(25) }}">
+            </label>
+            <label class="field">
+              <span>消息最长间隔（秒）</span>
+              <input type="number" name="messageIntervalSecondsMax" min="0" max="600" value="{{ block.send.messageIntervalSecondsMax|default(90) }}">
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>发送方式</span>
+              <select name="messageMode">
+                <option value="random" {% if (block.send.messageMode or "random") == "random" %}selected{% endif %}>随机发送（从消息列表随机挑一条）</option>
+                <option value="all" {% if block.send.messageMode == "all" %}selected{% endif %}>全部发送（按列表顺序逐条发出）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>发送时间 · 续火花（到点开始发送）</span>
+              <input type="time" name="sendAt" value="{{ block.send_window_start }}" step="60">
+            </label>
+            <label class="field">
+              <span>失败后重试间隔（分钟，0 = 不自动重试）</span>
+              <input type="number" name="retryAfterMinutes" min="0" max="180" value="{{ block.send.retryAfterMinutes|default(0) }}">
+            </label>
+          </div>
+        </form>
+      </div>
+
+      <!-- ================= 群聊保活 ================= -->
+      <div class="channel-head">
+        <div class="channel-head-copy">
+          <h3><i data-lucide="messages-square"></i>群聊保活</h3>
+          <p>按固定周期向选定群聊发送一条消息，避免长期未发言被移出群聊。</p>
+        </div>
+        <div class="channel-actions">
+          <form
+            method="post"
+            action="/accounts/{{ uid }}/group-ping/test"
+            data-confirm-title="测试群聊保活"
+            data-confirm="将立即给「{{ block.username }}」选中的群真实发送一条保活消息，忽略发送周期。确认继续？"
+            data-confirm-accept="确认发送"
+          >
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="button button-quiet button-sm" type="submit">
+              <i data-lucide="play"></i><span>测试发送</span>
+            </button>
+          </form>
+          <form method="post" action="/accounts/{{ uid }}/group-ping/toggle" data-switch-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="enabled" value="{% if block.group.enabled %}on{% endif %}" data-switch-value>
+            <button
+              type="button"
+              class="switch{% if block.group.enabled %} is-on{% endif %}"
+              role="switch"
+              aria-checked="{{ 'true' if block.group.enabled else 'false' }}"
+              aria-label="群聊保活{% if block.group.enabled %}已开启{% else %}已关闭{% endif %}，点击切换"
+              data-switch-name="群聊保活"
+              data-switch
+              {% if not block.enabled %}disabled title="账号已停用，请先在「账号与登录」启用"{% endif %}
+            >
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </form>
+          <span class="switch-status" data-switch-status></span>
+        </div>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">3</span>保活群聊</h4>
+        <form method="post" action="/accounts/{{ uid }}/group-ping" class="form-stack" data-autosave>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="groupScope" value="selection">
+          <div class="friend-picker-toolbar">
+            <div>
+              <strong>要保活的群</strong>
+              <p class="friend-picker-status">
+                {% if block.group_scanned %}
+                读取到 {{ block.group_names|length }} 个群，勾选保活 {{ block.group_scope_count }} 个
+                {% else %}
+                还没有读取这个账号的群列表
+                {% endif %}
+              </p>
+            </div>
+            <button
+              class="button button-quiet button-sm"
+              type="submit"
+              formaction="/accounts/{{ uid }}/group-ping/scan"
+            >
+              <i data-lucide="refresh-cw"></i><span>读取群列表</span>
+            </button>
+          </div>
+
+          {% if block.group_names %}
+          <!-- 列表真的渲染出来了才允许写群名单：页面没读到群时不能把已有勾选清空 -->
+          <input type="hidden" name="groupsReady" value="1">
+          <div class="avatar-picker" data-avatar-picker>
+            <input class="friend-search-input avatar-picker-search" type="search" placeholder="搜索群名" aria-label="搜索群聊">
+            <p class="friend-picker-summary" data-avatar-summary>已选 0 个</p>
+            <div class="avatar-picker-list">
+              {% for name in block.group_names %}
+              <label class="avatar-option">
+                <span class="avatar-option-media">
+                  {% if block.group_avatars.get(name) %}
+                  <img src="{{ block.group_avatars.get(name) }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+                  {% else %}
+                  <span class="avatar-option-fallback">{{ name[:1] }}</span>
+                  {% endif %}
+                </span>
+                <span class="avatar-option-name">{{ name }}</span>
+                <input type="checkbox" name="groups" value="{{ name }}" {% if name in block.group.groups %}checked{% endif %}>
+              </label>
+              {% endfor %}
+            </div>
+            <p class="avatar-picker-empty" data-avatar-empty hidden>没有匹配的群。</p>
+          </div>
+          {% else %}
+          <p class="notice-inline">
+            <i data-lucide="info"></i>
+            <span>还没有读取这个账号的群列表。点右上「读取群列表」读一次（约 15 秒，需该账号登录态有效）。</span>
+          </p>
+          {% endif %}
+        </form>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">4</span>发送内容与周期</h4>
+        <form method="post" action="/accounts/{{ uid }}/group-ping" class="form-stack" data-autosave>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="groupScope" value="content">
+          <div class="field">
+            <span>消息列表</span>
+            <div
+              class="variant-editor"
+              data-variant-editor
+              data-emoji-names="{{ chat_emoji_names|default([], true)|join(',') }}"
+            >
+              <div class="variant-list" data-variant-list></div>
+              <div class="variant-empty" data-variant-empty hidden>
+                还没有内容。加一条文字，或者直接发个表情。
+              </div>
+              <div class="variant-toolbar">
+                <button type="button" class="variant-add" data-add-text>
+                  <i data-lucide="type"></i><span>加文字</span>
+                </button>
+                <button type="button" class="variant-add is-emoji" data-add-emoji aria-expanded="false">
+                  <i data-lucide="smile-plus"></i><span>加表情</span>
+                </button>
+                <span class="variant-count" data-variant-count></span>
+              </div>
+              <div class="variant-tray" data-variant-tray hidden>
+                <div class="variant-tray-head">
+                  <span data-tray-title>选一个表情</span>
+                  <button type="button" class="variant-tray-close" data-tray-close aria-label="收起">✕</button>
+                </div>
+                <div class="variant-tray-grid" data-tray-grid></div>
+                <label class="variant-tray-custom">
+                  <span>自定义</span>
+                  <input type="text" maxlength="16" placeholder="表情名字，例如 续火花" data-tray-custom>
+                </label>
+              </div>
+              <p class="variant-hint">
+                每行一条，每次随机选一条发出。表情是「点一下就发出去」的贴纸，同样算群内发言。
+              </p>
+            </div>
+            <textarea name="groupMessageVariants" rows="4" data-variant-value hidden>{{ (block.group.messageVariants or [])|join('\n') }}</textarea>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>发送周期（天）</span>
+              <input type="number" name="groupIntervalDays" min="1" max="29" value="{{ block.group.intervalDays|default(7) }}">
+            </label>
+            <label class="field">
+              <span>发送方式</span>
+              <select name="groupMessageMode">
+                <option value="random" {% if (block.group.messageMode or "random") == "random" %}selected{% endif %}>随机发送（从消息列表随机挑一条）</option>
+                <option value="all" {% if block.group.messageMode == "all" %}selected{% endif %}>全部发送（按列表顺序逐条发出）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>发送时间 · 群聊保活（到点开始发送）</span>
+              <input type="time" name="groupSendAt" value="{{ block.group_window_start }}" step="60">
+            </label>
+            <label class="field">
+              <span>失败后重试间隔（分钟，0 = 不自动重试）</span>
+              <input type="number" name="groupRetryAfterMinutes" min="0" max="180" value="{{ block.group.retryAfterMinutes|default(0) }}">
+            </label>
+          </div>
+        </form>
+      </div>
+    </section>
+    {% endfor %}
+
+    
+  </div>
+</div>
+{% endblock %}

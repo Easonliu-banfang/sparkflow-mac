@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+
+{% block nav_key %}accounts{% endblock %}
+{% block page_key %}accounts{% endblock %}
+{% block title %}账号{% endblock %}
+
+{% block eyebrow %}<span>{{ accounts|length }} 个抖音账号</span>{% endblock %}
+{% block page_title %}账号与登录{% endblock %}
+{% block page_sub %}<p class="page-sub">每个账号一套独立的浏览器和登录态，互不影响。系统每天自动检查一次登录是否还在。</p>{% endblock %}
+
+{% block topbar_actions %}
+<form
+  method="post"
+  action="/ops/patrol"
+  data-confirm-title="登录检测"
+  data-confirm="将用每个账号自己的浏览器打开抖音（只读，不发任何消息），检查登录态是否还在。有发送任务在跑时会跳过。约 20~60 秒，确认开始？"
+  data-confirm-accept="开始检测"
+>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button class="button button-quiet button-sm" type="submit">
+    <i data-lucide="shield-check"></i><span>登录检测</span>
+  </button>
+</form>
+<a class="button button-primary button-sm" href="/login-workspace">
+  <i data-lucide="scan-qr-code"></i><span>扫码登录另一个账号</span>
+</a>
+{% endblock %}
+
+{% block content %}
+{% if accounts %}
+<div class="account-stack">
+  {% for account in accounts %}
+  {% set login = account_login_view(account) %}
+  {% set enabled = account.enabled|default(true) %}
+  <details class="fold account-fold" id="account-{{ account.unique_id }}" data-login-state="{{ login.state }}">
+    <summary>
+      <span class="account-ident">
+        {% set self_avatar = avatar_proxy_url(account.account_avatar) %}
+        <span class="account-avatar">{{ (account.username or "A")[:1] }}{% if self_avatar %}<img src="{{ self_avatar }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+        <span class="account-name">
+          <strong>{{ account.username }}</strong>
+          <small>{{ account.targets|default([], true)|length }} 个目标好友 · 缓存 {{ account.friends_cache|default([], true)|length }} 个</small>
+        </span>
+      </span>
+      <span class="summary-metrics">
+        <span class="pill {{ login.pill }}" data-login-pill="{{ login.state }}">{{ login.label }}</span>
+        <span class="pill {% if enabled %}success{% else %}warning{% endif %}">{% if enabled %}已启用{% else %}已停用{% endif %}</span>
+      </span>
+      <i class="fold-chevron" data-lucide="chevron-down"></i>
+    </summary>
+
+    <div class="fold-body" data-account-body>
+      <p class="account-check">
+        {% if login.checked_label %}最近检查：{{ login.checked_label }}{% else %}还没检查过，下一次自动检查会补上{% endif %}
+        {% if login.needs_relogin and login.reason %}<span class="account-check-reason">{{ login.reason }}</span>{% endif %}
+      </p>
+
+      <div class="account-actions">
+        <button
+          class="account-action"
+          type="button"
+          data-open-browser
+          data-browser-url="/accounts/{{ account.unique_id }}/browser"
+          data-csrf-token="{{ csrf_token }}"
+        >
+          <i data-lucide="monitor"></i>
+          <span class="account-action-copy">
+            <strong>打开浏览器</strong>
+            <small>用这个账号自己的浏览器打开私信页</small>
+          </span>
+        </button>
+
+        <form method="post" action="/accounts/{{ account.unique_id }}/toggle-enabled">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="account-action" type="submit">
+            <i data-lucide="{% if enabled %}power-off{% else %}power{% endif %}"></i>
+            <span class="account-action-copy">
+              <strong>{% if enabled %}停用账号{% else %}启用账号{% endif %}</strong>
+              <small>{% if enabled %}续火花和群聊保活都不再执行{% else %}按各账号设置恢复自动执行{% endif %}</small>
+            </span>
+          </button>
+        </form>
+
+        {% if login.needs_relogin %}
+        <a class="account-action" href="/login-workspace?relogin={{ account.unique_id|urlencode }}">
+          <i data-lucide="scan-qr-code"></i>
+          <span class="account-action-copy">
+            <strong>重新登录</strong>
+            <small>登录态已失效，扫码换一份新的</small>
+          </span>
+        </a>
+        {% endif %}
+
+        <form
+          method="post"
+          action="/accounts/{{ account.unique_id }}/delete"
+          data-confirm-title="删除账号"
+          data-confirm="将删除账号“{{ account.username }}”及其目标、发送账本和失败记录。此操作无法撤销。"
+          data-confirm-accept="确认删除"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="account-action account-action-danger" type="submit">
+            <i data-lucide="trash-2"></i>
+            <span class="account-action-copy">
+              <strong>删除账号</strong>
+              <small>连同目标和发送记录一起删掉</small>
+            </span>
+          </button>
+        </form>
+      </div>
+
+      <p class="notice-inline" data-account-message hidden></p>
+    </div>
+  </details>
+  {% endfor %}
+</div>
+
+{% else %}
+<div class="empty-state">
+  还没有账号。<a href="/login-workspace">去登录页扫码添加</a>第一个抖音账号。
+</div>
+{% endif %}
+{% endblock %}

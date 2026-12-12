@@ -1,0 +1,145 @@
+{% set current_nav %}{% block nav_key %}dashboard{% endblock %}{% endset %}
+{% set nav = current_nav|trim %}
+{% set nav_attention = (ops.send_console.summary.today_attention_targets if ops is defined and ops and ops.send_console is defined else 0) or 0 %}
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#faf6f1" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#161311" media="(prefers-color-scheme: dark)">
+    <title>{% block title %}续火花{% endblock %} · SparkFlow</title>
+    <script>
+      // Runs before first paint: a stored choice wins, otherwise follow the system.
+      (function () {
+        var stored = null;
+        try { stored = localStorage.getItem("sparkflow-theme"); } catch (e) {}
+        var theme = stored === "light" || stored === "dark"
+          ? stored
+          : (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+        // Old single-page bookmarks pointed at anchors on "/".
+        var legacy = {
+          "#account-management": "/accounts",
+          "#interactive-login-section": "/login-workspace",
+          "#config-panel": "/send-settings#messages",
+          "#ops-panel": "/settings#ops",
+          "#settings-panel": "/settings#system",
+          "#user-management": "/settings#local",
+          "#password-panel": "/settings#local"
+        };
+        if (location.pathname === "/" && legacy[location.hash]) {
+          location.replace(legacy[location.hash]);
+        }
+      })();
+    </script>
+    <link rel="stylesheet" href="/static/app.css?v=20261212-4">
+  </head>
+  <body data-page="{% block page_key %}dashboard{% endblock %}">
+    <div class="shell">
+      <aside class="rail" aria-label="主导航">
+        <a class="brand" href="/">
+          <span class="brand-mark"><i data-lucide="flame"></i></span>
+          <span>续火花<small>SparkFlow</small></span>
+        </a>
+        <nav class="nav">
+          <a class="nav-item {% if nav == 'dashboard' %}active{% endif %}" href="/"><i data-lucide="sun"></i><span>今日</span></a>
+
+          <a class="nav-item {% if nav == 'progress' %}active{% endif %}" href="/progress"><i data-lucide="activity"></i><span>执行进度</span></a>
+          <a class="nav-item {% if nav == 'send_settings' %}active{% endif %}" href="/send-settings"><i data-lucide="send"></i><span>续火花</span></a>
+          <a class="nav-item {% if nav == 'auto_reply' %}active{% endif %}" href="/auto-reply"><i data-lucide="sparkles"></i><span>智能回复</span></a>
+          <a class="nav-item {% if nav == 'accounts' %}active{% endif %}" href="/accounts"><i data-lucide="users"></i><span>账号与登录</span></a>
+          <div class="nav-label">{% if is_admin %}管理{% else %}个人{% endif %}</div>
+          <a class="nav-item {% if nav == 'settings' %}active{% endif %}" href="/settings"><i data-lucide="sliders-horizontal"></i><span>{% if is_admin %}设置{% else %}修改密码{% endif %}</span></a>
+          {% if is_admin %}
+          <a class="nav-item {% if nav == 'logs' %}active{% endif %}" href="/ops/logs"><i data-lucide="scroll-text"></i><span>运行日志</span></a>
+          {% endif %}
+        </nav>
+        <div class="rail-foot">
+          <div class="who">
+            <span class="who-avatar">{{ (current_user or "A")[:1] }}</span>
+            <span class="who-copy"><strong>{{ current_user or "本机" }}</strong><small>本机 · 免登录</small></span>
+            <button class="icon-button" type="button" data-theme-toggle aria-label="切换深浅色" title="切换深浅色">
+              <i data-lucide="moon" class="theme-light-icon"></i>
+              <i data-lucide="sun" class="theme-dark-icon"></i>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="main">
+        <header class="mobile-top">
+          <a class="brand" href="/"><span class="brand-mark"><i data-lucide="flame"></i></span><span>续火花</span></a>
+          <div class="mobile-top-actions">
+            {% if is_admin %}
+            <a class="icon-button" href="/ops/logs" aria-label="运行日志" title="运行日志"><i data-lucide="scroll-text"></i></a>
+            {% endif %}
+            <button class="icon-button" type="button" data-theme-toggle aria-label="切换深浅色" title="切换深浅色">
+              <i data-lucide="moon" class="theme-light-icon"></i>
+              <i data-lucide="sun" class="theme-dark-icon"></i>
+            </button>
+          </div>
+        </header>
+
+        <main class="page">
+          <header class="page-head">
+            <div class="page-head-copy">
+              <div class="eyebrow">{% block eyebrow %}{% endblock %}</div>
+              <h1 class="page-title">{% block page_title %}续火花{% endblock %}</h1>
+              {% block page_sub %}{% endblock %}
+            </div>
+            <div class="actions">{% block topbar_actions %}{% endblock %}</div>
+          </header>
+
+          {% if flash %}
+          <div class="flash flash-{{ flash.level }}" role="status">{{ flash.message }}</div>
+          {% endif %}
+
+          {% if login_alerts %}
+          <div class="login-alert-stack" role="alert">
+            {% for alert in login_alerts %}
+            <div class="login-alert login-alert-{{ alert.level }}" title="{{ alert.reason }}">
+              <span class="login-alert-dot" aria-hidden="true"></span>
+              <div class="login-alert-copy">
+                <strong>{{ alert.name }}</strong>
+                <span>{{ alert.message }}</span>
+              </div>
+              <a class="login-alert-action" href="/login-workspace?relogin={{ alert.unique_id|urlencode }}">
+                <i data-lucide="scan-qr-code"></i><span>重新登录</span>
+              </a>
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+
+          {% block content %}{% endblock %}
+        </main>
+      </div>
+    </div>
+
+    <nav class="tabbar" aria-label="底部导航" style="--tabs: 6">
+      <a class="{% if nav == 'dashboard' %}active{% endif %}" href="/"><i data-lucide="sun"></i>今日</a>
+
+      <a class="{% if nav == 'progress' %}active{% endif %}" href="/progress"><i data-lucide="activity"></i>进度</a>
+      <a class="{% if nav == 'send_settings' %}active{% endif %}" href="/send-settings"><i data-lucide="send"></i>续火花</a>
+      <a class="{% if nav == 'auto_reply' %}active{% endif %}" href="/auto-reply"><i data-lucide="sparkles"></i>智能回复</a>
+      <a class="{% if nav == 'accounts' %}active{% endif %}" href="/accounts"><i data-lucide="users"></i>账号</a>
+      <a class="{% if nav in ['settings', 'logs'] %}active{% endif %}" href="/settings"><i data-lucide="sliders-horizontal"></i>{% if is_admin %}设置{% else %}密码{% endif %}</a>
+    </nav>
+
+    <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+      <div class="confirm-icon"><i data-lucide="triangle-alert"></i></div>
+      <h2 id="confirm-title">确认操作</h2>
+      <p id="confirm-message">请确认是否继续。</p>
+      <div class="confirm-actions">
+        <button class="button button-quiet" type="button" data-confirm-cancel>取消</button>
+        <button class="button button-danger" type="button" data-confirm-accept>确认执行</button>
+      </div>
+    </dialog>
+
+    <script defer src="/static/lucide.min.js?v=20260710"></script>
+    <script defer src="/static/app.js?v=20261206-9"></script>
+    {% block scripts %}{% endblock %}
+  </body>
+</html>

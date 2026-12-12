@@ -1,0 +1,109 @@
+{
+  "multiTask": true,
+  "taskCount": 1,
+  "proxyAddress": "",
+  "messageTemplate": "🤩今日火花+1\r\n",
+  "saveDebugArtifacts": false,
+  "useProtocolSender": false,
+  "protocolDryRun": false,
+  "browserSenderAccounts": [],
+  "sendStrategy": {
+    "shuffleTargets": true,
+    "accountStartDelaySecondsMin": 15,
+    "accountStartDelaySecondsMax": 60,
+    "messageIntervalSecondsMin": 25,
+    "messageIntervalSecondsMax": 70,
+    "messageVariants": [
+      "🤩今日火花+1",
+      "今天来补个火花",
+      "给你续一下今天的火花",
+      "路过给你加个小火花"
+    ]
+  },
+  "dailySendWindow": {
+    "enabled": true,
+    "startHour": 10,
+    "endHour": 18,
+    "scheduleIntervalMinutes": 20
+  },
+  "hitokotoTypes": [
+    "文学",
+    "影视",
+    "诗词",
+    "哲学"
+  ],
+  "happyNewYear": {
+    "enabled": false,
+    "messageTemplate": "\r\n"
+  },
+  "friendListScan": {
+    "maxScanSeconds": 300,
+    "idleScanSeconds": 120,
+    "scrollStepPx": 400,
+    "scrollDelaySeconds": 0.8
+  },
+  "persistentBrowserProfiles": {
+    "enabled": true,
+    "root": "/opt/douyin-sparkflow/state/browser-profiles",
+    "seedCookiesWhenEmpty": true,
+    "syncStoredCookiesBeforeRun": true,
+    "refreshStoredCookiesAfterLogin": true
+  },
+  "notifications": {
+    "enabled": false,
+    "channels": {
+      "telegram": {
+        "enabled": false,
+        "useProxy": true,
+        "botToken": "",
+        "chatId": ""
+      },
+      "dingtalk": {
+        "enabled": false,
+        "useProxy": false,
+        "webhookUrl": "",
+        "secret": ""
+      },
+      "wecom": {
+        "enabled": false,
+        "useProxy": false,
+        "webhookUrl": ""
+      },
+      "webhook": {
+        "enabled": false,
+        "useProxy": false,
+        "url": "",
+        "extraFields": {}
+      }
+    }
+  },
+  "autoReply": {
+    "enabled": false,
+    "scope": "friends",
+    "targets": [],
+    "systemPrompt": "你在替机主回复抖音私信。要求：中文，口语，一到两句，不超过 {maxChars} 字；不暴露自己是 AI 或自动程序，不提「自动」「机器人」；不承诺具体时间、金额、见面；遇到借钱、转账、验证码、隐私、约见这类事，只回一句「我看看，晚点回你」；不发表情包、不加链接、不重复对方原话。",
+    "maxChars": 60,
+    "historyTurns": 6,
+    "baseUrl": "https://token.sensenova.cn/v1",
+    "model": "sensenova-6.8-flash-lite",
+    "apiKey": "",
+    "intervalMinutes": 5,
+    "minReplyIntervalSeconds": 90,
+    "maxRepliesPerConversationPerDay": 5,
+    "maxRepliesPerDay": 50,
+    "quietStartHour": 23,
+    "quietEndHour": 8,
+    "ignoreKeywords": [
+      "转账",
+      "借钱",
+      "借我",
+      "验证码",
+      "银行卡",
+      "密码",
+      "身份证",
+      "支付宝",
+      "微信支付"
+    ],
+    "maxConversationsPerRun": 6
+  }
+}

@@ -1,0 +1,275 @@
+{% extends "base.html" %}
+
+{% block nav_key %}dashboard{% endblock %}
+{% block page_key %}dashboard{% endblock %}
+{% block title %}今日{% endblock %}
+
+{% set summary = ops.send_console.summary %}
+{% set total = summary.total_targets or 0 %}
+{% set strong = summary.today_confirmed_targets or 0 %}
+{% set weak = (summary.today_page_echo_targets or 0) + (summary.today_receipt_only_targets or 0) %}
+{% set sent = strong + weak %}
+{# Half-up rounding, so the server-rendered numbers match app.js Math.round(). #}
+{% set strong_pct = ((strong * 100 / total) + 0.5)|round(0, 'floor')|int if total else 0 %}
+{% set sent_pct = ((sent * 100 / total) + 0.5)|round(0, 'floor')|int if total else 0 %}
+{# The weak segment takes the rounding remainder, so the two segments always add
+   up to the displayed total and can never show more than 100%. #}
+{% set weak_pct = sent_pct - strong_pct %}
+{% set remaining = total - sent if total > sent else 0 %}
+{% set attention = summary.today_attention_targets or 0 %}
+{% set pending = (summary.today_pending_targets or 0) + (summary.today_unprocessed_targets or 0) %}
+
+{% block eyebrow %}
+<span>{{ ops.send_console.nowDisplay or "" }}</span>
+<span class="live" data-overview-live-state>实时</span>
+{% endblock %}
+
+{% block page_title %}<span data-overview-headline>{% if not total %}还没有要续的火花{% elif remaining %}今天还差 {{ remaining }} 个火花{% else %}今天的火花都续上了{% endif %}</span>{% endblock %}
+
+{% block topbar_actions %}
+<form
+  method="post"
+  action="/ops/run-failed"
+  data-confirm-title="补发异常目标"
+  data-confirm="将补发 {{ retry_friend_count or 0 }} 个好友、{{ retry_group_count or 0 }} 个群（都只补今天没发出去的）。确认继续吗？"
+  data-confirm-accept="开始补发"
+  data-confirm-tone="primary"
+>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button
+    class="button button-quiet"
+    type="submit"
+    data-action-count-source="attention"
+    {% if ops.task_lock.running or attention == 0 %}disabled{% endif %}
+  >
+    <i data-lucide="rotate-ccw"></i><span>补发异常</span><b class="count-badge" data-action-count>{{ attention }}</b>
+  </button>
+</form>
+<form
+  method="post"
+  action="/ops/run-now"
+  data-confirm-title="全部重发"
+  data-confirm="这会向 {{ total }} 个好友目标再次发送消息（包括今天已经成功的），完成后把每个账号的群聊保活也全发一遍。确认继续吗？"
+  data-confirm-accept="确认全部重发"
+>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button
+    class="button button-primary"
+    type="submit"
+    data-disable-while-running
+    data-action-count-source="total"
+    {% if ops.task_lock.running or total == 0 %}disabled{% endif %}
+  >
+    <i data-lucide="send"></i><span>全部重发</span>
+  </button>
+</form>
+{% endblock %}
+
+{% set ar = auto_overview or {} %}
+{% set ar_today = ar.get("today") or {} %}
+{% set ar_scan = ar.get("scan") or {} %}
+{% set ar_queue = ar.get("queue") or {} %}
+{% set ar_recent = ar.get("recent") or [] %}
+{% set ar_sent = ar_today.get("sent") or 0 %}
+{% set ar_eval = ar_today.get("evaluated") or 0 %}
+{% set ar_pending = ar_queue.get("count") or 0 %}
+{% set ar_reply_rate = ((ar_sent * 100 / ar_eval) + 0.5)|round(0, 'floor')|int if ar_eval else 0 %}
+
+{% block content %}
+<div data-overview-root>
+  <div
+    class="status-banner {% if ops.task_lock.running %}warning{% else %}info{% endif %}"
+    data-task-banner
+    {% if not ops.task_lock.running and not ops.task_lock.stale %}hidden{% endif %}
+  >
+    <strong>
+      <i data-lucide="{% if ops.task_lock.running %}loader-circle{% else %}info{% endif %}"></i>
+      <span data-task-text>
+        {% if ops.task_lock.running %}
+        发送任务运行中，已运行约 {{ ops.task_lock.ageSeconds }} 秒
+        {% elif ops.task_lock.stale %}
+        检测到过期任务锁，下次启动任务时会自动清理
+        {% else %}
+        当前没有发送任务运行
+        {% endif %}
+      </span>
+    </strong>
+  </div>
+
+
+  <section class="hero" aria-label="今日发送进度" data-detail-open="streak" role="button" tabindex="0" title="点开看每个账号、每个好友的续上情况">
+    <div
+      class="progress-badge"
+      style="--strong-pct: {{ strong_pct }}%; --weak-pct: {{ weak_pct }}%"
+      data-overview-badge
+    >
+      <div>
+        <strong data-overview-value="progressPercent">{{ sent_pct }}%</strong>
+        <small>已发送</small>
+      </div>
+    </div>
+    <div class="hero-main">
+      <div class="hero-label"><i data-lucide="flame"></i>今天已续上</div>
+      <div class="hero-count"><span data-overview-value="progress">{{ sent }}/{{ total }}</span><small>个火花</small></div>
+      <div class="legend">
+        <span><i class="swatch swatch-strong"></i>成功 <b data-overview-value="confirmed">{{ strong }}</b></span>
+        <span><i class="swatch swatch-track"></i>待发送 <b data-overview-value="pending">{{ pending }}</b></span>
+      </div>
+      <div class="facts">
+        <div class="fact">
+          <small>{% if retry_friend_count %}下一轮{% elif retry_group_count %}下一轮 · 仅群保活{% else %}好友已发完{% endif %}</small>
+          <strong data-overview-value="nextTriggerAt">{{ next_run_display if (retry_friend_count or retry_group_count) else "今天已完成" }}</strong>
+        </div>
+        <div class="fact">
+          <small>最近成功</small>
+          <strong data-overview-value="lastConfirmedAt">{{ summary.last_confirmed_display or "-" }}</strong>
+        </div>
+      </div>
+    </div>
+
+
+  <script type="application/json" id="detail-data">{{ (detail_payload or {})|tojson }}</script>
+  <script defer src="/static/detail-sheet.js?v=20261212-5"></script>
+    {% set gp = group_ping_summary or {} %}
+    <aside class="hero-aside" aria-label="群聊保活" data-group-ping-card data-detail-open="group" role="button" tabindex="0" title="点开看每个群今天保活没有">
+      <div class="hero-aside-label"><i data-lucide="messages-square"></i>群聊保活</div>
+      {% if gp.get("enabled") %}
+      <div class="hero-aside-count">
+        <span data-group-ping-today>{{ gp.get("todaySentCount") or 0 }}</span>
+        <small>/ {{ gp.get("groupCount") or 0 }} 个群</small>
+      </div>
+      <div class="hero-aside-legend">
+        <span><i class="swatch swatch-track"></i>待保活 <b data-group-ping-pending>{{ gp.get("pendingCount") or 0 }}</b></span>
+        {% if gp.get("dueCount") %}
+        <span class="hero-aside-due"><i class="swatch swatch-warn"></i>已到期 <b data-group-ping-due>{{ gp.get("dueCount") }}</b></span>
+        {% endif %}
+      </div>
+      <div class="hero-aside-foot">
+        每 {{ gp.get("intervalDays") or 7 }} 天一轮{% if gp.get("lastSentDisplay") %} · 最近 {{ gp.get("lastSentDisplay") }}{% endif %}
+      </div>
+      {% else %}
+      <div class="hero-aside-count"><span>—</span><small>未启用</small></div>
+      <div class="hero-aside-foot">去「续火花」页开启后，这里会显示今天保活了几个群。</div>
+      {% endif %}
+    </aside>
+  </section>
+
+  <dialog class="detail-sheet" id="detail-sheet" aria-labelledby="detail-title">
+    <header class="detail-sheet-head">
+      <div>
+        <h2 id="detail-title" data-detail-title>续火花明细</h2>
+        <p class="detail-sheet-sub" data-detail-sub></p>
+      </div>
+      <button type="button" class="detail-sheet-close" data-detail-close aria-label="关闭">✕</button>
+    </header>
+    <div class="detail-sheet-body" data-detail-body></div>
+  </dialog>
+
+  <div class="callout" data-attention-callout {% if not attention %}hidden{% endif %}>
+    <i data-lucide="triangle-alert"></i>
+    <p><b><span data-overview-value="attention">{{ attention }}</span> 个目标没发出去</b> · 发送失败或受账号异常影响，去「账号与登录」页可看原因。</p>
+  </div>
+
+  <div class="section-head">
+    <div>
+      <h2>智能回复</h2>
+      <p>今天自动监听到的会话与 AI 判定结果，点任一行可去设置页调整话术。</p>
+    </div>
+    <a class="button button-quiet" href="/progress">
+      <i data-lucide="activity"></i><span>执行进度</span>
+    </a>
+  </div>
+
+  <section class="card ar-panel" aria-label="今日智能回复">
+    <div class="ar-head">
+      <span class="pill {% if ar.get('listening') %}success{% endif %}" data-ar-listening-pill>
+        <i data-lucide="{% if ar.get('listening') %}radio{% else %}pause-circle{% endif %}"></i>
+        <span data-ar-listening-text>{% if ar.get('listening') %}监听中{% else %}未监听{% endif %}</span>
+      </span>
+      <div class="ar-headline" data-ar-current>
+        {% if ar.get('listening') and ar.get('current') %}
+        正在处理 <b>{{ ar.current }}</b>
+        {% elif ar.get('listening') %}
+        正在扫描会话列表{% if ar.get('lastScanDisplay') %} · 最近一次 {{ ar.lastScanDisplay }}{% endif %}
+        {% else %}
+        监听器未启动，去「智能回复」页开启后这里会实时更新
+        {% endif %}
+      </div>
+      <small class="ar-account" data-ar-account>{% if ar.get('account') %}账号 {{ ar.account }}{% endif %}</small>
+    </div>
+
+    <div class="metric-grid">
+      <div class="metric-card success">
+        <div class="metric-label">今日已回复</div>
+        <div class="metric-value" data-overview-value="arSent">{{ ar_sent }}</div>
+        <div class="metric-help">{% if ar_eval %}占评估数的 {{ ar_reply_rate }}%{% else %}今天还没有评估记录{% endif %}</div>
+      </div>
+      <div class="metric-card info">
+        <div class="metric-label">今日已评估</div>
+        <div class="metric-value" data-overview-value="arEvaluated">{{ ar_eval }}</div>
+        <div class="metric-help">涉及 {{ ar_today.get("conversations") or 0 }} 个会话</div>
+      </div>
+      <div class="metric-card {% if ar_pending %}warning{% endif %}">
+        <div class="metric-label">队列待处理</div>
+        <div class="metric-value" data-overview-value="arPending">{{ ar_pending }}</div>
+        <div class="metric-help">{% if ar_pending %}正在按发起时间排队{% else %}当前没有积压{% endif %}</div>
+      </div>
+      <div class="metric-card {% if ar_scan.get('unreadTotal') %}info{% endif %}">
+        <div class="metric-label">未读会话</div>
+        <div class="metric-value" data-overview-value="arUnread">{{ ar_scan.get("unreadTotal") or 0 }}</div>
+        <div class="metric-help">共扫描到 {{ ar_scan.get("conversationCount") or 0 }} 个会话</div>
+      </div>
+    </div>
+
+    <div class="ar-queue" data-ar-queue-wrap {% if not ar_queue.get("items") %}hidden{% endif %}>
+      <span class="ar-subtitle">正在处理</span>
+      <div class="ar-queue-items" data-ar-queue>
+        {% for item in ar_queue.get("items") or [] %}
+        <span class="pill {{ item.chipClass or '' }}">{{ item.name }}{% if item.label %} · {{ item.label }}{% endif %}</span>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="ar-subtitle">最近动态</div>
+    {% if ar_recent %}
+    <div class="list" data-ar-recent>
+      {% for row in ar_recent %}
+      <a class="ar-row" href="/auto-reply">
+        <span class="conv-avatar">
+          {% if row.avatar %}
+          <img src="{{ row.avatar }}" alt="" loading="lazy" referrerpolicy="no-referrer"
+               onerror="this.style.display='none'">
+          {% endif %}
+          <span class="conv-initial" style="--h:{{ name_hue(row.name) }}">{{ row.name[:1] or "?" }}</span>
+        </span>
+        <span class="conv-row-main">
+          <span class="conv-row-name">
+            {{ row.name }}
+            <span class="ar-kind">{% if row.isGroup %}群聊{% else %}私信{% endif %}</span>
+          </span>
+          {% if row.peer %}
+          <span class="ar-peer">对方：{{ row.peer }}</span>
+          {% endif %}
+          {% if row.reply %}
+          <span class="ar-reply">回复：{{ row.reply }}</span>
+          {% elif row.detail %}
+          <span class="ar-reply ar-reply-muted">{{ row.detail }}</span>
+          {% endif %}
+        </span>
+        <span class="ar-row-meta">
+          {# tone 沿用进度页约定：ok/weak/bad 映射到 success/warning/danger #}
+          {% set tone_class = {"ok": "success", "weak": "warning", "bad": "danger", "muted": ""}.get(row.tone, "") %}
+          <span class="pill {{ tone_class }}">{{ row.label }}</span>
+          <small>{{ row.finishedDisplay }}</small>
+        </span>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-state" data-ar-empty>今天还没有自动回复记录，监听器一有发现就会显示在这里。</div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}
+
+

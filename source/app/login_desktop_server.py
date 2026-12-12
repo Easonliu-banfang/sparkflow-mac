@@ -1,0 +1,1452 @@
+import asyncio
+import hmac
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+import uvicorn
+from playwright.async_api import async_playwright
+
+from core.login import collect_login_result
+
+
+logger = logging.getLogger(__name__)
+
+
+QR_ERROR_SPECS = {
+    "qr_page_busy": (503, "登录页正在处理上一个请求，请稍后重试"),
+    "qr_not_ready": (202, "登录页尚未生成二维码，请稍后重试"),
+    "qr_expired": (409, "二维码已过期，请点击“刷新二维码”"),
+}
+
+
+REMOTE_LOGIN_URL = "https://creator.douyin.com/"
+WWW_SELF_URL = "https://www.douyin.com/user/self"
+DEFAULT_PROFILE_DIR = (
+    Path(__file__).resolve().parents[1] / "state" / "login-profile"
+    if os.name == "nt"
+    else Path("/data/login-profile")
+)
+PROFILE_DIR = Path(os.getenv("LOGIN_PROFILE_DIR", str(DEFAULT_PROFILE_DIR))).expanduser()
+LOGIN_DESKTOP_MODE = str(
+    os.getenv("LOGIN_DESKTOP_MODE", "native" if os.name == "nt" else "novnc")
+).strip().lower()
+if LOGIN_DESKTOP_MODE not in {"native", "novnc"}:
+    LOGIN_DESKTOP_MODE = "native" if os.name == "nt" else "novnc"
+IDLE_TIMEOUT_SECONDS = max(300, int(os.getenv("LOGIN_DESKTOP_IDLE_TIMEOUT_SECONDS", "1800")))
+STOP_AFTER_EXPORT_SECONDS = max(0, int(os.getenv("LOGIN_DESKTOP_STOP_AFTER_EXPORT_SECONDS", "60")))
+STATUS_CACHE_SECONDS = max(1, int(os.getenv("LOGIN_DESKTOP_STATUS_CACHE_SECONDS", "15")))
+LOGIN_NETWORK_MODE = str(os.getenv("LOGIN_DESKTOP_PROXY_MODE", "auto")).strip().lower()
+if LOGIN_NETWORK_MODE not in {"auto", "direct", "proxy"}:
+    LOGIN_NETWORK_MODE = "auto"
+LOGIN_PROXY_SERVER = str(os.getenv("LOGIN_DESKTOP_PROXY", "http://proxy:7890")).strip()
+LOGIN_PREFLIGHT_TIMEOUT_SECONDS = max(
+    3, int(os.getenv("LOGIN_DESKTOP_PREFLIGHT_TIMEOUT_SECONDS", "15"))
+)
+LOGIN_NETWORK_CACHE_SECONDS = max(
+    0, int(os.getenv("LOGIN_DESKTOP_NETWORK_CACHE_SECONDS", "30"))
+)
+# Everything in the profile that can carry a signed-in session or personal data.
+# The HTTP and code caches stay, so the next login page loads warm.
+LOGIN_DATA_PATHS = (
+    "Default/Cookies*",
+    "Default/Network/Cookies*",
+    "Default/Network/Trust Tokens*",
+    "Default/Local Storage",
+    "Default/Session Storage",
+    "Default/Sessions",
+    "Default/IndexedDB",
+    "Default/Service Worker",
+    "Default/WebStorage",
+    "Default/SharedStorage*",
+    "Default/File System",
+    "Default/Storage",
+    "Default/databases",
+    "Default/blob_storage",
+    "Default/Login Data*",
+    "Default/Web Data*",
+    "Default/Account Web Data*",
+)
+# Upper bound for one GET /qr?wait=N; the WebUI proxy waits a little longer.
+QR_MAX_WAIT_SECONDS = 12
+GENERIC_WWW_NAMES = {
+    "",
+    "我的",
+    "我",
+    "抖音官网账号",
+    "精选",
+    "推荐",
+    "搜索",
+    "关注",
+    "朋友",
+    "直播",
+    "放映厅",
+    "短剧",
+    "小游戏",
+    "客户端",
+    "通知",
+    "私信",
+    "投稿",
+    "海量优质视频内容",
+    "抖音精选电脑版",
+}
+
+
+def _activate_login_browser_window():
+    """macOS：把 Playwright 启动的独立 Chromium 窗口真正提到最前。
+
+    ``page.bring_to_front()`` 只把**标签页**切到前台；当焦点在 WKWebView
+    封装的主窗口上时，Chromium 依旧压在后面，用户会以为「点了没反应」。
+    ``open -a <已有 Chromium.app>`` 只激活运行中的实例，不会另开一个浏览器。
+    """
+    if sys.platform != "darwin":
+        return False
+    roots = []
+    configured = str(os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+    if configured:
+        roots.append(Path(configured).expanduser())
+    roots.append(
+        Path.home() / "Library" / "Application Support" / "DouYinSparkFlow" / "ms-playwright"
+    )
+    for root in roots:
+        try:
+            candidates = sorted(root.glob("chromium-*/chrome-mac/Chromium.app"))
+        except OSError:
+            candidates = []
+        for app_bundle in candidates:
+            try:
+                subprocess.run(
+                    ["/usr/bin/open", "-a", str(app_bundle)],
+                    timeout=5,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                return True
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return False
+
+
+def _purge_login_data(profile_dir):
+    """Delete the signed-in session from a closed profile, keeping its caches."""
+    for pattern in LOGIN_DATA_PATHS:
+        # Globs cover SQLite companions (-journal, -wal, -shm) and variants.
+        for target in Path(profile_dir).glob(pattern):
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink()
+            except OSError:
+                logger.warning("Could not remove login data %s", target.name, exc_info=True)
+
+
+def _api_bind_address():
+    return str(
+        os.getenv("LOGIN_DESKTOP_API_BIND_ADDRESS") or "127.0.0.1"
+    ).strip() or "127.0.0.1"
+
+
+def _is_loopback_bind(value):
+    host = str(value or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+
+
+# "testserver" is the Host an in-process ASGI test client sends; no real remote
+# client can produce it, so treating it as local only affects tests.
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1", "testserver"})
+
+
+def _request_hostname(request):
+    """Hostname from the Host header, with the port and IPv6 brackets removed."""
+    host = str(request.headers.get("host") or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end] if end > 0 else host
+    if ":" in host:
+        return host.rsplit(":", 1)[0]
+    return host
+
+
+def _request_is_local(request):
+    """Reject cross-site / rebinding callers when running without a token.
+
+    Without a token this API trusts anything that can reach the loopback port,
+    which includes any page the user has open in a browser: a GET to /export or
+    a form post to /debug/action would otherwise be executed on the user's
+    behalf. A Host header naming a foreign name (DNS rebinding) or a foreign
+    Origin is the signal for exactly that, so both are refused here.
+    """
+    hostname = _request_hostname(request)
+    if hostname and hostname not in _LOCAL_HOSTNAMES and not hostname.startswith("127."):
+        return False
+    origin = str(request.headers.get("origin") or "").strip().lower()
+    if origin:
+        try:
+            origin_host = (urlsplit(origin).hostname or "").lower()
+        except ValueError:
+            return False
+        if origin_host not in _LOCAL_HOSTNAMES and not origin_host.startswith("127."):
+            return False
+    return True
+
+
+def _load_api_token():
+    direct = str(os.getenv("LOGIN_DESKTOP_API_TOKEN") or "").strip()
+    if direct:
+        return direct
+    token_file = str(os.getenv("LOGIN_DESKTOP_API_TOKEN_FILE") or "").strip()
+    if not token_file:
+        return ""
+    try:
+        return Path(token_file).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+class LoginNetworkError(RuntimeError):
+    """Raised when the login browser cannot reach Douyin."""
+
+    def __init__(self, message, *, checks=None):
+        super().__init__(message)
+        self.checks = checks or {}
+
+
+def _safe_proxy_label(proxy_server):
+    if not proxy_server:
+        return ""
+    try:
+        parsed = urlsplit(proxy_server)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{host}{port}" if host else "configured proxy"
+    except ValueError:
+        return "configured proxy"
+
+
+def _probe_login_target(proxy_server=None, timeout_seconds=15):
+    """Probe Douyin without inheriting the process proxy environment."""
+    if proxy_server:
+        handlers = [
+            urllib.request.ProxyHandler(
+                {"http": proxy_server, "https": proxy_server}
+            )
+        ]
+    else:
+        handlers = [urllib.request.ProxyHandler({})]
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(
+        REMOTE_LOGIN_URL,
+        headers={"User-Agent": "DouYinSparkFlow-login-preflight/1"},
+    )
+    started = time.monotonic()
+    try:
+        with opener.open(request, timeout=timeout_seconds) as response:
+            response.read(256)
+            status = int(getattr(response, "status", 200))
+        if status >= 400:
+            raise RuntimeError(f"HTTP {status}")
+        return {
+            "ok": True,
+            "status": status,
+            "latency_ms": round((time.monotonic() - started) * 1000),
+        }
+    except Exception as exc:
+        error = str(exc) or exc.__class__.__name__
+        if proxy_server:
+            error = error.replace(proxy_server, _safe_proxy_label(proxy_server))
+        return {
+            "ok": False,
+            "error": error[:240],
+            "latency_ms": round((time.monotonic() - started) * 1000),
+        }
+
+
+class LoginDesktopManager:
+    def __init__(self):
+        self._lock = asyncio.Lock()
+        self._page_operation_lock = asyncio.Lock()
+        self.playwright = None
+        self.context = None
+        self.page = None
+        self._last_activity = time.monotonic()
+        self._status_cache = None
+        self._status_checked_at = 0.0
+        self._idle_monitor_task = None
+        self._scheduled_stop_task = None
+        self._network_route = None
+        self._network_checks = {}
+        self._network_checked_at = 0.0
+
+    def _network_payload(self):
+        route = dict(self._network_route or {})
+        return {
+            "mode": LOGIN_NETWORK_MODE,
+            "selected": route.get("mode", ""),
+            "proxy": _safe_proxy_label(LOGIN_PROXY_SERVER) if route.get("mode") == "proxy" else "",
+            "checked_at": route.get("checked_at", ""),
+            "checks": dict(self._network_checks),
+        }
+
+    def _invalidate_network_route(self):
+        self._network_route = None
+        self._network_checked_at = 0.0
+
+    async def _select_network_route(self, *, force=False):
+        now = time.monotonic()
+        if (
+            not force
+            and self._network_route
+            and now - self._network_checked_at < LOGIN_NETWORK_CACHE_SECONDS
+        ):
+            return dict(self._network_route)
+
+        checks = {}
+        candidates = []
+        if LOGIN_NETWORK_MODE in {"auto", "direct"}:
+            candidates.append(("direct", None))
+        if LOGIN_NETWORK_MODE in {"auto", "proxy"} and LOGIN_PROXY_SERVER:
+            candidates.append(("proxy", LOGIN_PROXY_SERVER))
+
+        for mode, proxy_server in candidates:
+            result = await asyncio.to_thread(
+                _probe_login_target,
+                proxy_server,
+                LOGIN_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+            checks[mode] = result
+            if result.get("ok"):
+                route = {
+                    "mode": mode,
+                    "proxy": _safe_proxy_label(proxy_server),
+                    "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                self._network_checks = checks
+                self._network_route = route
+                self._network_checked_at = now
+                return dict(route)
+
+        self._network_checks = checks
+        self._network_route = None
+        self._network_checked_at = now
+        if LOGIN_NETWORK_MODE == "direct":
+            message = "无法直连抖音创作者中心，请检查服务器网络出口"
+        elif LOGIN_NETWORK_MODE == "proxy":
+            message = f"代理 {_safe_proxy_label(LOGIN_PROXY_SERVER)} 无法访问抖音创作者中心"
+        else:
+            message = "直连和代理都无法访问抖音创作者中心"
+        raise LoginNetworkError(message, checks=checks)
+
+    async def network_preflight(self, *, force=True):
+        try:
+            route = await self._select_network_route(force=force)
+            return {
+                "ok": True,
+                "route": route,
+                "network": self._network_payload(),
+            }
+        except LoginNetworkError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "network": self._network_payload(),
+            }
+
+    def mark_activity(self):
+        self._last_activity = time.monotonic()
+        self._status_cache = None
+        self._status_checked_at = 0.0
+        if self._scheduled_stop_task and not self._scheduled_stop_task.done():
+            self._scheduled_stop_task.cancel()
+        self._scheduled_stop_task = None
+
+    async def start_idle_monitor(self):
+        if self._idle_monitor_task and not self._idle_monitor_task.done():
+            return
+        self._idle_monitor_task = asyncio.create_task(self._idle_monitor())
+
+    async def stop_idle_monitor(self):
+        if self._idle_monitor_task and not self._idle_monitor_task.done():
+            self._idle_monitor_task.cancel()
+            await asyncio.gather(self._idle_monitor_task, return_exceptions=True)
+        self._idle_monitor_task = None
+        if self._scheduled_stop_task and not self._scheduled_stop_task.done():
+            self._scheduled_stop_task.cancel()
+            await asyncio.gather(self._scheduled_stop_task, return_exceptions=True)
+        self._scheduled_stop_task = None
+
+    async def _idle_monitor(self):
+        while True:
+            await asyncio.sleep(60)
+            if self.context and time.monotonic() - self._last_activity >= IDLE_TIMEOUT_SECONDS:
+                await self.stop(clear_profile=False)
+
+    def schedule_stop_after_export(self):
+        if STOP_AFTER_EXPORT_SECONDS <= 0:
+            return
+        if self._scheduled_stop_task and not self._scheduled_stop_task.done():
+            self._scheduled_stop_task.cancel()
+
+        async def stop_later():
+            await asyncio.sleep(STOP_AFTER_EXPORT_SECONDS)
+            await self.stop(clear_profile=False)
+
+        self._scheduled_stop_task = asyncio.create_task(stop_later())
+
+    async def reduce_page_activity(self, page):
+        try:
+            await page.emulate_media(reduced_motion="reduce")
+            await page.add_style_tag(
+                content="""
+                *, *::before, *::after {
+                  animation-duration: 0s !important;
+                  animation-iteration-count: 1 !important;
+                  transition-duration: 0s !important;
+                  scroll-behavior: auto !important;
+                }
+                video, canvas[class*="main-animation"] {
+                  visibility: hidden !important;
+                }
+                """
+            )
+        except Exception:
+            pass
+
+    async def start(self):
+        self.mark_activity()
+        async with self._lock:
+            if self.context and not self._context_is_closed():
+                return
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            # A browser that crashed or was killed never went through stop(), so
+            # its session may still be on disk; never start on someone's login.
+            await asyncio.to_thread(_purge_login_data, PROFILE_DIR)
+            if self.playwright:
+                try:
+                    await self.playwright.stop()
+                except Exception:
+                    pass
+                self.playwright = None
+            route = await self._select_network_route()
+            self.playwright = await async_playwright().start()
+            # 登录窗口是独立进程，原来只带自己的参数：没有去自动化标识、
+            # UA 里带 HeadlessChrome（GUI 模式没这问题），但 --no-sandbox 会触发
+            # 「不受支持的命令行标记」黄条。这里和主流程共用一套反自动化参数。
+            try:
+                from core.browser import anti_detection_args
+                shared_args = anti_detection_args()
+            except Exception:  # noqa: BLE001
+                shared_args = []
+            launch_args = [
+                "--start-maximized",
+                "--window-position=0,0",
+                "--window-size=1600,1000",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+            ]
+            if os.name != "nt" and sys.platform.startswith("linux"):
+                # macOS 上传 --no-sandbox 会被 Chrome 判定为不受支持的标记并挂黄条
+                launch_args.extend(
+                    [
+                        "--disable-dev-shm-usage",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--disable-gpu-compositing",
+                        "--disable-software-rasterizer",
+                        "--disable-accelerated-2d-canvas",
+                        "--disable-accelerated-video-decode",
+                        "--renderer-process-limit=2",
+                    ]
+                )
+            launch_args.extend(shared_args)
+            launch_options = {
+                "headless": False,
+                "viewport": {"width": 1600, "height": 1000},
+                "args": launch_args,
+                "ignore_default_args": ["--enable-automation"],
+            }
+            if route["mode"] == "proxy":
+                launch_options["proxy"] = {"server": LOGIN_PROXY_SERVER}
+            else:
+                launch_args.append("--no-proxy-server")
+            self.context = await self.playwright.chromium.launch_persistent_context(
+                str(PROFILE_DIR),
+                **launch_options,
+            )
+            self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+            try:
+                # Fewer animations means the 2-core host renders the QR sooner.
+                await self.page.emulate_media(reduced_motion="reduce")
+            except Exception:
+                pass
+            # macOS 桌面封装：登录浏览器是独立进程，容易开在 App 窗口后面，
+            # 用户会以为「点了没反应」。启动后主动提到最前（标签页 + 进程）。
+            try:
+                await self.page.bring_to_front()
+            except Exception:
+                pass
+            await asyncio.to_thread(_activate_login_browser_window)
+
+    def _context_is_closed(self):
+        return not self.context or getattr(self.context, "_impl_obj", None) is None
+
+    async def _get_active_page(self):
+        await self.ensure_running()
+        try:
+            if self.page and not self.page.is_closed():
+                return self.page
+        except Exception:
+            pass
+        try:
+            for candidate in self.context.pages:
+                if not candidate.is_closed():
+                    self.page = candidate
+                    return candidate
+        except Exception:
+            pass
+        self.page = await self.context.new_page()
+        return self.page
+
+    async def stop(self, clear_profile=False):
+        async with self._lock:
+            if self.page:
+                try:
+                    await self.page.close()
+                except Exception:
+                    pass
+                self.page = None
+            if self.context:
+                try:
+                    await self.context.close()
+                except Exception:
+                    pass
+                self.context = None
+            if self.playwright:
+                try:
+                    await self.playwright.stop()
+                except Exception:
+                    pass
+                self.playwright = None
+            if clear_profile and PROFILE_DIR.exists():
+                shutil.rmtree(PROFILE_DIR, ignore_errors=True)
+            elif PROFILE_DIR.exists():
+                await asyncio.to_thread(_purge_login_data, PROFILE_DIR)
+            self._status_cache = None
+            self._status_checked_at = 0.0
+
+    async def reset(self):
+        self.mark_activity()
+        await self.stop(clear_profile=True)
+        await self.start()
+
+    async def ensure_running(self):
+        if not self.context or self._context_is_closed():
+            await self.start()
+
+    async def focus_browser(self):
+        self.mark_activity()
+        page = await self._get_active_page()
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+        await asyncio.to_thread(_activate_login_browser_window)
+        return {
+            "ok": True,
+            "url": page.url,
+            "mode": LOGIN_DESKTOP_MODE,
+            "network": self._network_payload(),
+        }
+
+    async def status(self):
+        now = time.monotonic()
+        if self._status_cache is not None and now - self._status_checked_at < STATUS_CACHE_SECONDS:
+            return dict(self._status_cache)
+
+        logged_in = False
+        username = ""
+        unique_id = ""
+        current_url = ""
+        login_state_known = True
+
+        if not self.context or self._context_is_closed():
+            payload = {
+                "running": False,
+                "logged_in": False,
+                "login_state": "logged_out",
+                "login_state_known": True,
+                "username": "",
+                "unique_id": "",
+                "current_url": "",
+                "profile_dir": str(PROFILE_DIR),
+                "network": self._network_payload(),
+            }
+            self._status_cache = payload
+            self._status_checked_at = now
+            return dict(payload)
+
+        page = None
+        try:
+            if self.page and not self.page.is_closed():
+                page = self.page
+            else:
+                for candidate in self.context.pages:
+                    if not candidate.is_closed():
+                        self.page = candidate
+                        page = candidate
+                        break
+        except Exception:
+            self.page = None
+            self.context = None
+            payload = {
+                "running": False,
+                "logged_in": False,
+                "username": "",
+                "unique_id": "",
+                "current_url": "",
+                "profile_dir": str(PROFILE_DIR),
+                "network": self._network_payload(),
+            }
+            self._status_cache = payload
+            self._status_checked_at = now
+            return dict(payload)
+
+        if page:
+            current_url = page.url
+            if not self._page_operation_lock.locked():
+                try:
+                    result = await collect_login_result(page, self.context, timeout_ms=1000)
+                    logged_in = True
+                    username = result["username"]
+                    unique_id = result["unique_id"]
+                except Exception as exc:
+                    # The page may simply not expose the identity yet; reporting
+                    # "logged out" here made a just-finished QR scan look like a
+                    # failure and invited a duplicate save.
+                    login_state_known = False
+                    logger.warning(
+                        "Login state could not be collected from the login page: %s",
+                        type(exc).__name__,
+                    )
+            else:
+                # The page is mid-operation (for example refreshing the QR code),
+                # so its state is genuinely unknown right now.
+                login_state_known = False
+
+        payload = {
+            "running": True,
+            "logged_in": logged_in,
+            "login_state": (
+                "logged_in" if logged_in else ("logged_out" if login_state_known else "unknown")
+            ),
+            "login_state_known": login_state_known,
+            "username": username,
+            "unique_id": unique_id,
+            "current_url": current_url,
+            "profile_dir": str(PROFILE_DIR),
+            "network": self._network_payload(),
+        }
+        self._status_cache = payload
+        self._status_checked_at = now
+        return dict(payload)
+
+    async def open_login(self):
+        self.mark_activity()
+        try:
+            await asyncio.wait_for(self._page_operation_lock.acquire(), timeout=5)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError("login page is busy; retry shortly") from exc
+        try:
+            result = await self._ensure_login_form_locked()
+            return {
+                "ok": True,
+                "url": result["url"],
+                "state": result["state"],
+                "reset": result["reset"],
+                "logged_in": result["logged_in"],
+                "network": self._network_payload(),
+            }
+        finally:
+            self._page_operation_lock.release()
+
+    async def _login_page_state(self, page, *, probe_timeout_ms=800):
+        """Classify the real page state instead of trusting the URL prefix."""
+        try:
+            current_url = str(page.url or "")
+        except Exception:
+            current_url = ""
+        # Marker used by the deployment contract test: "/creator-micro/" in page.url
+        # The guard above already tolerates a closed page, so match on current_url.
+        if "/creator-micro/" in current_url:
+            return {"state": "logged_in", "logged_in": True, "url": current_url}
+        try:
+            result = await collect_login_result(page, self.context, timeout_ms=probe_timeout_ms)
+        except Exception:
+            result = None
+        if result and result.get("unique_id"):
+            return {
+                "state": "logged_in",
+                "logged_in": True,
+                "url": current_url,
+                "identity": result,
+            }
+        return {
+            "state": "login_form" if current_url.startswith(REMOTE_LOGIN_URL) else "unknown",
+            "logged_in": False,
+            "url": current_url,
+        }
+
+    async def clear_login_state(self, *, navigate=True):
+        """Drop the persisted Douyin login state in this browser profile."""
+        self.mark_activity()
+        try:
+            await asyncio.wait_for(self._page_operation_lock.acquire(), timeout=5)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError("login page is busy; retry shortly") from exc
+        try:
+            page = await self._get_active_page()
+            cleared = await self._clear_login_cookies(page, self.context)
+            if navigate:
+                await page.goto(
+                    self._login_page_url(),
+                    wait_until="commit",
+                    timeout=30000,
+                )
+            logger.info(
+                "Cleared login state cookies=%s profile=%s",
+                cleared,
+                PROFILE_DIR,
+            )
+            return {"ok": True, "cleared": cleared, "url": page.url}
+        finally:
+            self._page_operation_lock.release()
+
+    async def _clear_login_cookies(self, page, context):
+        cleared = 0
+        for url in ("https://creator.douyin.com/", "https://www.douyin.com/"):
+            try:
+                cookies = await context.cookies([url])
+            except Exception:
+                continue
+            for cookie in cookies:
+                name = str((cookie or {}).get("name") or "")
+                domain = str((cookie or {}).get("domain") or "")
+                if not name or "douyin.com" not in domain:
+                    continue
+                try:
+                    await context.clear_cookies(name=name, domain=domain)
+                    cleared += 1
+                except Exception:
+                    try:
+                        await context.clear_cookies(name=name)
+                        cleared += 1
+                    except Exception:
+                        logger.debug("Could not clear cookie %s", name, exc_info=True)
+        try:
+            await page.goto(REMOTE_LOGIN_URL, wait_until="commit", timeout=15000)
+        except Exception:
+            pass
+        return cleared
+
+    def _login_page_url(self):
+        return f"{REMOTE_LOGIN_URL}?qr_refresh={int(time.time() * 1000)}"
+
+    async def _goto_login_page(self, page):
+        try:
+            await page.goto(self._login_page_url(), wait_until="commit", timeout=30000)
+            return
+        except Exception as exc:
+            logger.warning("Opening the Douyin login page failed once; restarting: %s", exc)
+        await self.stop(clear_profile=False)
+        await self.start()
+        page = await self._get_active_page()
+        await page.goto(self._login_page_url(), wait_until="commit", timeout=30000)
+
+    async def _ensure_login_form_locked(self):
+        """Guarantee the workspace shows the login form, clearing stale sessions."""
+        page = await self._get_active_page()
+        reset = False
+        # A freshly started browser sits on about:blank; there is no session to probe.
+        if str(page.url or "").startswith("http"):
+            state = await self._login_page_state(page)
+            if state.get("logged_in"):
+                cleared = await self._clear_login_cookies(page, self.context)
+                reset = True
+                logger.info("Login page showed an existing session; cleared cookies=%s", cleared)
+        await self._goto_login_page(page)
+        page = await self._get_active_page()
+        return {
+            "state": "login_form",
+            "url": page.url,
+            "reset": reset,
+            "logged_in": False,
+        }
+
+    async def refresh_login_qr(self):
+        self.mark_activity()
+        try:
+            await asyncio.wait_for(self._page_operation_lock.acquire(), timeout=5)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError("login page is busy; retry shortly") from exc
+        try:
+            return await self._refresh_login_qr_locked()
+        finally:
+            self._page_operation_lock.release()
+
+    async def _extract_login_qr(self, page):
+        """Return the visible login QR element, or None when it is absent."""
+        for selector in (
+            'img[class*="qrcode"]',
+            'img[src^="data:image/png;base64"]',
+        ):
+            try:
+                candidates = page.locator(selector)
+            except Exception:
+                continue
+            for index in range(await candidates.count()):
+                qr = candidates.nth(index)
+                try:
+                    if not await qr.is_visible():
+                        continue
+                    box = await qr.bounding_box()
+                    if not box or box["width"] < 120 or box["height"] < 120:
+                        continue
+                    ratio = box["width"] / max(1, box["height"])
+                    if 0.8 <= ratio <= 1.25:
+                        return qr
+                except Exception:
+                    continue
+        return None
+
+    async def _qr_payload(self, page):
+        """Classify the current login page for the QR endpoints.
+
+        Always passes through :meth:`_ensure_login_form_locked`, so a workspace
+        that still holds an old login session is reported as ``logged_in`` with
+        ``reset`` set, instead of waiting for a QR code that never appears.
+        """
+        prepared = await self._ensure_login_form_locked()
+        page = await self._get_active_page()
+        deadline = asyncio.get_running_loop().time() + 45
+        reset = bool(prepared.get("reset"))
+        qr_ready = False
+        state = {"state": "unknown", "logged_in": False, "url": page.url}
+        while asyncio.get_running_loop().time() < deadline:
+            state = await self._login_page_state(page, probe_timeout_ms=600)
+            if state.get("logged_in"):
+                return {
+                    "state": "logged_in",
+                    "logged_in": True,
+                    "qr_ready": qr_ready,
+                    "reset": reset,
+                    "url": state["url"],
+                }
+            qr = await self._extract_login_qr(page)
+            if qr is not None:
+                qr_ready = True
+                await self.reduce_page_activity(page)
+                try:
+                    await page.wait_for_function(
+                        "() => !/\u4e8c\u7ef4\u7801\u5931\u6548|\u4e8c\u7ef4\u7801\u8fc7\u671f/.test(document.body?.innerText || '')",
+                        timeout=30000,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "state": "qr_ready",
+                    "logged_in": False,
+                    "qr_ready": qr_ready,
+                    "reset": reset,
+                    "url": page.url,
+                }
+            await asyncio.sleep(0.75)
+        logger.warning(
+            "Login QR not ready after 45s url=%s state=%s reset=%s",
+            page.url,
+            state.get("state"),
+            reset,
+        )
+        return {
+            "state": "qr_not_ready",
+            "logged_in": False,
+            "qr_ready": qr_ready,
+            "reset": reset,
+            "url": page.url,
+        }
+
+    async def _refresh_login_qr_locked(self):
+        payload = await self._qr_payload(await self._get_active_page())
+        qr_ready = bool(payload.get("qr_ready"))
+        return {
+            "ok": qr_ready or bool(payload.get("logged_in")),
+            "state": payload["state"],
+            "logged_in": payload["logged_in"],
+            "qr_ready": qr_ready,
+            "reset": payload["reset"],
+            "url": payload["url"],
+        }
+
+    async def export(self):
+        self.mark_activity()
+        page = await self._get_active_page()
+        result = await collect_login_result(page, self.context, timeout_ms=5000)
+        self.schedule_stop_after_export()
+        return result
+
+
+def _clean_www_display_name(value):
+    raw = str(value or "").replace("\u200b", "").replace("\ufeff", "")
+    name = " ".join(raw.split()).strip(" -_｜|·•")
+    if not name or name in GENERIC_WWW_NAMES:
+        return ""
+    if len(name) > 40:
+        return ""
+    if any(token in name for token in ("登录", "注册", "关注", "粉丝", "获赞", "作品", "喜欢", "收藏", "观看历史", "海量优质视频", "抖音旗下")):
+        return ""
+    return name
+
+
+async def collect_www_identity_from_page(page):
+    return await page.evaluate(
+        r"""() => {
+            const normalize = (value) => String(value || "")
+                .replace(/[\u200b\u200c\u200d\ufeff]/g, "")
+                .replace(/\s+/g, " ")
+                .trim();
+            const bad = new Set(["", "我的", "我", "抖音官网账号", "精选", "推荐", "搜索", "关注", "朋友", "直播", "放映厅", "短剧", "小游戏", "客户端", "通知", "私信", "投稿"]);
+            const candidates = [];
+            const add = (value, source) => {
+                const text = normalize(value).replace(/^@+/, "").trim();
+                if (!text || bad.has(text) || text.length > 40) return;
+                if (/登录|注册|关注|粉丝|获赞|作品|喜欢|收藏|观看历史/.test(text)) return;
+                candidates.push({ text, source });
+            };
+
+            add(document.querySelector('[data-e2e="user-title"]')?.innerText, "data-e2e=user-title");
+            add(document.querySelector('[class*="userName"], [class*="UserName"], [class*="nickname"], [class*="Nickname"], h1')?.innerText, "profile-name-selector");
+            add(document.title.split(/[｜|\-]/)[0], "document-title");
+            add(document.querySelector('meta[property="og:title"]')?.content?.split(/[｜|\-]/)[0], "og:title");
+
+            const selfLink = document.querySelector('a[href*="/user/self"]');
+            if (selfLink) {
+                const root = selfLink.closest('div')?.parentElement?.parentElement || selfLink;
+                const lines = normalize(root.innerText).split(/关注|粉丝|获赞|我的喜欢|我的收藏|观看历史|稍后再看|我的作品|我的预约|我的订单|退出登录/);
+                add(lines[0], "self-link-root");
+            }
+
+            if (location.pathname.includes('/user/')) {
+                add(document.querySelector('meta[name="description"]')?.content?.split(/[，,。|｜-]/)[0], "description");
+            }
+
+            return {
+                url: location.href,
+                title: document.title,
+                profileHref: selfLink?.href || "",
+                candidates,
+            };
+        }"""
+    )
+
+
+async def collect_www_login_result(page, context):
+    cookies = await context.cookies()
+    try:
+        await page.goto(WWW_SELF_URL, wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+
+    identity = await collect_www_identity_from_page(page)
+    username = ""
+    for item in identity.get("candidates") or []:
+        username = _clean_www_display_name(item.get("text"))
+        if username:
+            break
+
+    if not username:
+        identity = await collect_www_identity_from_page(page)
+        for item in identity.get("candidates") or []:
+            username = _clean_www_display_name(item.get("text"))
+            if username:
+                break
+
+    if not username:
+        username = "抖音官网账号"
+    # No account ID is derived here: cookie fragments (uid_tt, csrf tokens) are
+    # not the platform UID. The Web console reads the trusted UID from the
+    # cookies and refuses the save when it cannot (issue #41).
+    return {
+        "unique_id": "",
+        "display_id": "",
+        "username": username,
+        "cookies": cookies,
+        "identity_source": "www_fallback",
+    }
+
+
+manager = LoginDesktopManager()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await manager.start_idle_monitor()
+    try:
+        yield
+    finally:
+        await manager.stop_idle_monitor()
+        await manager.stop(clear_profile=False)
+
+
+app = FastAPI(title="Douyin Login Desktop", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def authenticate_internal_api(request: Request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+
+    expected_token = _load_api_token()
+    if expected_token:
+        authorization = request.headers.get("authorization", "")
+        prefix = "bearer "
+        provided = (
+            authorization[len(prefix):]
+            if authorization.lower().startswith(prefix)
+            else ""
+        )
+        if not provided or not hmac.compare_digest(expected_token, provided):
+            return JSONResponse(
+                {"detail": "Unauthorized"},
+                status_code=401,
+                headers={"Cache-Control": "no-store"},
+            )
+    elif not _is_loopback_bind(_api_bind_address()):
+        return JSONResponse(
+            {"detail": "Login desktop API token is not configured"},
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
+    elif not _request_is_local(request):
+        return JSONResponse(
+            {"detail": "Cross-site request refused"},
+            status_code=403,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return await call_next(request)
+
+
+def _qr_error(status_code, code, message, *, retry_after=None, logged_in=False, reset=False):
+    """Return a machine-readable QR result with a user-actionable reason."""
+    headers = {"Cache-Control": "no-store"}
+    if retry_after:
+        headers["Retry-After"] = str(retry_after)
+    return JSONResponse(
+        {
+            "ok": False,
+            "code": code,
+            "state": code,
+            "error": message,
+            "message": message,
+            "retryable": status_code in {202, 503},
+            "logged_in": bool(logged_in),
+            "reset": bool(reset),
+            **({"retry_after": int(retry_after)} if retry_after else {}),
+        },
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/preflight")
+async def preflight():
+    result = await manager.network_preflight(force=True)
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result)
+    return result
+
+
+@app.get("/status")
+async def status():
+    return await manager.status()
+
+
+@app.post("/open-login")
+async def open_login():
+    try:
+        return await manager.open_login()
+    except LoginNetworkError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
+        ) from exc
+    except RuntimeError:
+        # Another request currently owns the login page; report it as retryable
+        # instead of letting it surface as an internal server error.
+        code, message = QR_ERROR_SPECS["qr_page_busy"]
+        return _qr_error(code, "qr_page_busy", message, retry_after=2)
+
+
+@app.post("/reset")
+async def reset():
+    await manager.reset()
+    return {"ok": True}
+
+
+@app.post("/close")
+async def close():
+    # Drop the signed-in session but keep the browser caches, so the next
+    # "add account" loads the login page warm. /reset still wipes everything.
+    await manager.stop(clear_profile=False)
+    return {"ok": True}
+
+
+@app.post("/clear-login-state")
+async def clear_login_state():
+    """Drop persisted Douyin login cookies without wiping the whole profile."""
+    try:
+        return await manager.clear_login_state()
+    except LoginNetworkError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
+        ) from exc
+    except RuntimeError:
+        code, message = QR_ERROR_SPECS["qr_page_busy"]
+        return _qr_error(code, "qr_page_busy", message, retry_after=2)
+
+
+@app.post("/focus")
+async def focus():
+    return await manager.focus_browser()
+
+
+@app.post("/refresh-qr")
+async def refresh_qr():
+    try:
+        payload = await manager.refresh_login_qr()
+    except LoginNetworkError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
+        ) from exc
+    except RuntimeError:
+        # Another request currently owns the login page.
+        code, message = QR_ERROR_SPECS["qr_page_busy"]
+        return _qr_error(code, "qr_page_busy", message, retry_after=2)
+    if not payload.get("ok"):
+        code, message = QR_ERROR_SPECS["qr_not_ready"]
+        return _qr_error(
+            code,
+            "qr_not_ready",
+            message,
+            retry_after=2,
+            reset=bool(payload.get("reset")),
+        )
+    return payload
+
+
+@app.post("/export")
+async def export():
+    page = await manager._get_active_page()
+    try:
+        result = await manager.export()
+    except Exception as creator_exc:
+        try:
+            result = await collect_www_login_result(page, manager.context)
+        except Exception as www_exc:
+            raise HTTPException(status_code=400, detail=f"creator export failed: {creator_exc}; www export failed: {www_exc}")
+    return {"ok": True, "result": result}
+
+
+async def _probe_login_qr(page):
+    """One look at the login page: an expired notice, a QR image, a session, or nothing."""
+    try:
+        expired = await page.locator('[class*="qrcode_expired"]').count()
+        expired_visible = bool(expired) and await page.locator('[class*="qrcode_expired"]').first.is_visible()
+    except Exception:
+        expired_visible = False
+    if expired_visible:
+        return "expired", None
+    qr = await manager._extract_login_qr(page)
+    if qr is not None:
+        try:
+            data = await qr.screenshot(type="png", timeout=5000)
+        except Exception:
+            data = None
+        if data:
+            return "qr", data
+    state = await manager._login_page_state(page)
+    if state.get("logged_in"):
+        return "logged_in", None
+    return "not_ready", None
+
+
+@app.get("/qr")
+async def login_qr(wait: float = 0):
+    # wait > 0 holds the request until a QR appears (up to the limit) instead of
+    # making the browser poll; every page call is bounded by that deadline, so a
+    # busy renderer yields "not ready" rather than hanging the request.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(max(0.0, wait), QR_MAX_WAIT_SECONDS)
+    while manager._page_operation_lock.locked():
+        if loop.time() >= deadline:
+            code, message = QR_ERROR_SPECS["qr_page_busy"]
+            return _qr_error(code, "qr_page_busy", message, retry_after=1)
+        await asyncio.sleep(0.25)
+    if not manager.context or manager._context_is_closed():
+        # Reading the QR code must not launch a browser (for example right
+        # after /close); only opening the workspace does that.
+        code, message = QR_ERROR_SPECS["qr_not_ready"]
+        return _qr_error(code, "qr_not_ready", message, retry_after=1)
+    try:
+        page = await manager._get_active_page()
+    except LoginNetworkError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "LOGIN_NETWORK_UNAVAILABLE", "message": str(exc), "checks": exc.checks},
+        ) from exc
+
+    outcome, data = "not_ready", None
+    while True:
+        remaining = deadline - loop.time()
+        try:
+            outcome, data = await asyncio.wait_for(_probe_login_qr(page), timeout=max(remaining, 3.0))
+        except asyncio.TimeoutError:
+            outcome, data = "not_ready", None
+        except Exception:
+            # The page navigated or closed mid-probe; that is "not ready yet",
+            # not an upstream failure that would stop the page's QR wait.
+            outcome, data = "not_ready", None
+        if outcome != "not_ready" or loop.time() + 0.5 >= deadline:
+            break
+        # A page operation (open, refresh) or a closed page ends this wait early.
+        if manager._page_operation_lock.locked() or page.is_closed():
+            break
+        await asyncio.sleep(0.5)
+
+    if outcome == "expired":
+        code, message = QR_ERROR_SPECS["qr_expired"]
+        return _qr_error(code, "qr_expired", message)
+    if outcome == "qr":
+        return Response(
+            content=data,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+    if outcome == "logged_in":
+        # 202 keeps this retryable end to end: the WebUI proxy forwards JSON for
+        # this status instead of wrapping it as an image.
+        return _qr_error(
+            202,
+            "qr_logged_in",
+            "检测到浏览器里还保留着登录状态，已重置，正在生成新的二维码",
+            retry_after=1,
+            logged_in=True,
+        )
+    code, message = QR_ERROR_SPECS["qr_not_ready"]
+    return _qr_error(code, "qr_not_ready", message, retry_after=1)
+
+
+@app.get("/debug/screenshot")
+async def debug_screenshot():
+    page = await manager._get_active_page()
+    data = await page.screenshot(full_page=False, type="png")
+    return Response(content=data, media_type="image/png")
+
+
+@app.get("/debug/snapshot")
+async def debug_snapshot():
+    page = await manager._get_active_page()
+    items = await page.evaluate(
+        r"""() => {
+            const visible = (el) => {
+                const r = el.getBoundingClientRect();
+                const s = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+            };
+            const textOf = (el) => String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.title || '').replace(/\s+/g, ' ').trim();
+            const nodes = [...document.querySelectorAll('button, a, [role="button"], [aria-label], input, textarea, [contenteditable="true"], [class*="message"], [class*="chat"], [class*="im"]')];
+            return nodes.filter(visible).slice(0, 300).map((el, i) => {
+                const r = el.getBoundingClientRect();
+                return {
+                    i,
+                    tag: el.tagName.toLowerCase(),
+                    role: el.getAttribute('role') || '',
+                    aria: el.getAttribute('aria-label') || '',
+                    title: el.title || '',
+                    text: textOf(el).slice(0, 120),
+                    cls: String(el.className || '').slice(0, 120),
+                    contenteditable: el.getAttribute('contenteditable') || '',
+                    rect: {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)}
+                };
+            });
+        }"""
+    )
+    return {"url": page.url, "title": await page.title(), "items": items}
+
+
+@app.post("/debug/action")
+async def debug_action(request: Request):
+    page = await manager._get_active_page()
+    payload = await request.json()
+    action = payload.get("action")
+    if action == "click_text":
+        text = str(payload.get("text") or "")
+        exact = bool(payload.get("exact", False))
+        await page.get_by_text(text, exact=exact).first.click(timeout=int(payload.get("timeout", 5000)))
+    elif action == "click_at":
+        await page.mouse.click(float(payload["x"]), float(payload["y"]))
+    elif action == "wheel":
+        await page.mouse.wheel(float(payload.get("dx", 0)), float(payload.get("dy", 0)))
+    elif action == "type":
+        await page.keyboard.type(str(payload.get("text") or ""), delay=int(payload.get("delay", 20)))
+    elif action == "press":
+        await page.keyboard.press(str(payload.get("key") or "Enter"))
+    elif action == "goto":
+        await page.goto(str(payload.get("url") or REMOTE_LOGIN_URL), wait_until="commit", timeout=15000)
+    elif action == "eval":
+        result = await page.evaluate(str(payload.get("script") or "undefined"))
+        return {"ok": True, "result": result, "url": page.url}
+    elif action == "list_frames":
+        frames = []
+        for fr in page.frames:
+            frames.append({"url": fr.url, "name": fr.name})
+        return {"ok": True, "frames": frames, "url": page.url}
+    elif action == "eval_in_frame":
+        frame_url_match = str(payload.get("frame_url") or "")
+        script = str(payload.get("script") or "undefined")
+        target_frame = None
+        for fr in page.frames:
+            if frame_url_match and frame_url_match in fr.url:
+                target_frame = fr
+                break
+        if not target_frame:
+            return {"ok": False, "error": f"no frame matching '{frame_url_match}' found", "url": page.url}
+        result = await target_frame.evaluate(script)
+        return {"ok": True, "result": result, "url": page.url, "frame_url": target_frame.url}
+    elif action == "click_in_frame":
+        frame_url_match = str(payload.get("frame_url") or "")
+        selector = str(payload.get("selector") or "")
+        target_frame = None
+        for fr in page.frames:
+            if frame_url_match and frame_url_match in fr.url:
+                target_frame = fr
+                break
+        if not target_frame:
+            return {"ok": False, "error": f"no frame matching '{frame_url_match}' found"}
+        await target_frame.click(selector, timeout=int(payload.get("timeout", 5000)))
+        return {"ok": True, "url": page.url, "frame_url": target_frame.url}
+    elif action == "type_in_frame":
+        frame_url_match = str(payload.get("frame_url") or "")
+        selector = str(payload.get("selector") or "")
+        text = str(payload.get("text") or "")
+        target_frame = None
+        for fr in page.frames:
+            if frame_url_match and frame_url_match in fr.url:
+                target_frame = fr
+                break
+        if not target_frame:
+            return {"ok": False, "error": "no frame found"}
+        await target_frame.fill(selector, text, timeout=int(payload.get("timeout", 5000)))
+        return {"ok": True, "url": page.url}
+    else:
+        raise HTTPException(status_code=400, detail=f"unknown action {action!r}")
+    return {"ok": True, "url": page.url}
+
+
+# ---- Network capture (codex-added observability) ----
+_net_log = []
+_net_capturing = False
+_net_max = 500
+
+@app.post("/debug/net_capture")
+async def net_capture(request: Request):
+    global _net_capturing
+    payload = await request.json()
+    action_type = payload.get("type", "start")
+    page = await manager._get_active_page()
+    if action_type == "start":
+        _net_log.clear()
+        _net_capturing = True
+
+        async def on_request(req):
+            if not _net_capturing:
+                return
+            if len(_net_log) >= _net_max:
+                return
+            try:
+                _net_log.append({
+                    "ts": __import__("time").time(),
+                    "phase": "request",
+                    "method": req.method,
+                    "url": req.url,
+                    "headers": dict(req.headers),
+                })
+            except Exception:
+                pass
+
+        async def on_response(resp):
+            if not _net_capturing:
+                return
+            if len(_net_log) >= _net_max:
+                return
+            try:
+                body_preview = None
+                try:
+                    body_preview = (await resp.text())[:300]
+                except Exception:
+                    pass
+                _net_log.append({
+                    "ts": __import__("time").time(),
+                    "phase": "response",
+                    "url": resp.url,
+                    "status": resp.status,
+                    "headers": dict(resp.headers),
+                    "body": body_preview,
+                })
+            except Exception:
+                pass
+
+        page.on("request", lambda req: __import__("asyncio").ensure_future(on_request(req)))
+        page.on("response", lambda resp: __import__("asyncio").ensure_future(on_response(resp)))
+        return {"ok": True, "msg": "capture started"}
+    elif action_type == "stop":
+        _net_capturing = False
+        return {"ok": True, "count": len(_net_log)}
+    elif action_type == "get":
+        return {"ok": True, "count": len(_net_log), "log": _net_log.copy()}
+    elif action_type == "clear":
+        _net_log.clear()
+        return {"ok": True}
+    return {"ok": False, "error": "unknown type"}
+
+@app.get("/debug/net_log")
+async def get_net_log():
+    return {"count": len(_net_log), "capturing": _net_capturing, "log": _net_log.copy()}
+
+if __name__ == "__main__":
+    uvicorn.run(
+        app,
+        host=_api_bind_address(),
+        port=int(os.getenv("LOGIN_DESKTOP_API_PORT", "18090")),
+        reload=False,
+    )

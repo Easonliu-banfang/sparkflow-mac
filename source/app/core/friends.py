@@ -1,0 +1,1036 @@
+import asyncio
+import logging
+
+from core.browser import (
+    apply_stealth,
+    CONVERSATION_ROW_SELECTORS,
+    CONVERSATION_SCROLL_SELECTORS,
+    FRIEND_TAB_LABELS,
+    GROUP_TAB_LABELS,
+    account_profile_name,
+    acquire_browser_account_lock,
+    click_chat_tab,
+    conversation_row_name,
+    douyin_network_modes,
+    first_scrollable_element,
+    get_browser,
+    get_persistent_browser_context,
+    normalize_persistent_profile_config,
+    release_browser_account_lock,
+)
+from core.friend_identity import UserDetailCollector
+from core.login import collect_login_result
+from core.streak_state import AUTH_COOKIE_NAMES
+from utils.config import get_config, normalize_unique_id
+from utils.logger import setup_logger
+
+
+# The refresh runs inside the web process; without this the route/count/complete
+# lines never reach logs/app.log and a failed refresh is invisible.
+logger = setup_logger(level=logging.DEBUG)
+
+
+CATEGORY_LOGIN_REQUIRED = "login_required"
+CATEGORY_NETWORK_UNAVAILABLE = "network_unavailable"
+CATEGORY_STRUCTURE_CHANGED = "structure_changed"
+CATEGORY_EMPTY_RESULT = "empty_result"
+CATEGORY_INCOMPLETE_SCAN = "incomplete_scan"
+
+CATEGORY_LABELS = {
+    CATEGORY_LOGIN_REQUIRED: "登录失效",
+    CATEGORY_NETWORK_UNAVAILABLE: "网络不可用",
+    CATEGORY_STRUCTURE_CHANGED: "页面结构变化",
+    CATEGORY_EMPTY_RESULT: "未读到好友",
+    CATEGORY_INCOMPLETE_SCAN: "读取不完整",
+}
+
+
+class FriendScanResult(list):
+    """Friend names plus whether the scan provably reached the end of the list.
+
+    Behaves exactly like a list so existing callers keep working, but carries
+    ``complete`` so the caller can decide whether the result is strong enough to
+    refresh the send-time friend index. ``reason`` explains why an incomplete
+    scan stopped so the console can show it. When completeness is unknown (for
+    example a test double returning a plain list) it stays ``False``.
+    """
+
+    complete = False
+    reason = ""
+    uid_entries = ()
+    uid_summary = None
+    avatars = {}
+
+    def __init__(
+        self,
+        names=(),
+        *,
+        complete=False,
+        reason="",
+        uid_entries=(),
+        uid_summary=None,
+        avatars=None,
+    ):
+        super().__init__(names)
+        self.complete = bool(complete)
+        self.reason = str(reason or "")
+        # 昵称 → 头像 URL。会话列表里每行都带一张头像，扫描时顺手记下来，
+        # 控制台就不用为了显示头像再开一次浏览器。
+        self.avatars = dict(avatars or {})
+        # Friend uids read passively from the page's own user_detail responses.
+        # They only add stable keys; names and completeness stay DOM-owned.
+        self.uid_entries = [dict(entry) for entry in uid_entries or ()]
+        self.uid_summary = dict(uid_summary or {})
+
+
+class FriendRefreshError(RuntimeError):
+    """Friend refresh failure carrying a user-actionable category."""
+
+    def __init__(self, message, *, category=CATEGORY_STRUCTURE_CHANGED):
+        super().__init__(message)
+        self.category = category
+
+
+CREATOR_HOME_URL = "https://creator.douyin.com/"
+# The creator centre identity card is client-rendered and measured at 25-30s on a
+# cold cookie-only context, so this budget must cover a slow render instead of
+# turning it into a login failure.
+LOGIN_IDENTITY_TIMEOUT_MS = 60000
+IDENTITY_READ_ATTEMPTS = 2
+# A retry is only worth it when the first attempt failed inside this window (a
+# transient blank render); a failure that needed the whole budget is not that case.
+IDENTITY_RETRY_FAST_FAIL_MS = 15000
+# The retry starts from a freshly reloaded page, which needs the same cold render
+# time as the first attempt, so it gets a little more than the fast-failure window.
+IDENTITY_RETRY_BUDGET_MS = 20000
+# The reload before the retry only has to bring the shell back so the card can
+# render; waiting a full navigation timeout there would stall the save.
+IDENTITY_RELOAD_TIMEOUT_SECONDS = 20
+CHAT_PAGE_URL = "https://creator.douyin.com/creator-micro/data/following/chat"
+FRIENDS_TAB_SELECTOR = 'xpath=//*[@id="sub-app"]/div/div/div[1]/div[2]'
+# Douyin's chat page is a virtualized list and its generated wrapper classes and
+# child indexes change frequently.  Keep semantic/current selectors first, with
+# the historical XPath selectors last for older page variants.
+# 新版（2026-11/12 改版）会话行见 core.browser.CONVERSATION_ROW_SELECTORS，
+# 这里必须排在前面，否则改版后一条好友都读不到。
+FRIEND_ROW_SELECTORS = CONVERSATION_ROW_SELECTORS + (
+    'xpath=//*[@id="sub-app"]//div[contains(@class, "semi-list-item-body") and .//*[contains(@class, "item-header-name-")]]',
+    'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]//div[contains(@class, "semi-list-item-body semi-list-item-body-flex-start")]',
+)
+SCROLLABLE_FRIENDS_SELECTORS = CONVERSATION_SCROLL_SELECTORS + (
+    '#sub-app [class*="semi-list"] ul',
+    '#sub-app ul > div',
+    'xpath=//*[@id="sub-app"]/div/div[1]/div[2]/div[2]/div/div/div[3]/div/div/div/ul/div',
+)
+# 「没有更多」只能匹配叶子提示节点。原来的
+# ``//*[@id="sub-app"]//*[contains(normalize-space(.), "暂无")]`` 会命中任何
+# 文本里带这两个字的祖先容器（包括整个列表），于是扫到第一屏就 complete=True，
+# 好友索引被截断成前几条。
+NO_MORE_SELECTORS = (
+    'xpath=//div[contains(@class, "no-more-tip-ftdJnu")]',
+    'xpath=//*[@id="sub-app"]//*[contains(normalize-space(.), "没有更多")][not(*[contains(normalize-space(.), "没有更多")])]',
+    'xpath=//*[@id="sub-app"]//*[contains(normalize-space(.), "暂无")][not(*[contains(normalize-space(.), "暂无")])]',
+)
+LOADING_SELECTORS = (
+    'xpath=//div[contains(@class, "semi-spin")]',
+    '#sub-app [class*="loading"]',
+    '#sub-app [class*="Loading"]',
+)
+FRIEND_NAME_SELECTORS = (
+    '[class="conversationConversationItemtitle"]',
+    '[class*="conversationConversationItemtitle"]:not([class*="Wrapper"])',
+    'xpath=.//*[contains(@class, "item-header-name-")]',
+    '[class*="item-header-name-"]',
+)
+# Backward-compatible aliases for callers/tests that imported the old constants.
+TARGET_SELECTOR = FRIEND_ROW_SELECTORS[-1]
+SCROLLABLE_FRIENDS_SELECTOR = SCROLLABLE_FRIENDS_SELECTORS[-1]
+NO_MORE_SELECTOR = NO_MORE_SELECTORS[0]
+LOADING_SELECTOR = LOADING_SELECTORS[0]
+FIRST_FRIEND_SELECTOR = FRIEND_ROW_SELECTORS[0]
+FRIEND_NAME_SELECTOR = FRIEND_NAME_SELECTORS[0]
+LOGIN_MASK_SELECTORS = [".login-mask", ".login-guide-container", ".login-img-code-wrapper"]
+NON_LOGIN_DIALOG_DISMISS_TEXTS = (
+    "我知道了",
+    "知道了",
+    "好的",
+    "确定",
+    "确认",
+    "稍后再说",
+    "关闭",
+)
+NON_LOGIN_DIALOG_CLOSE_SELECTORS = (
+    ".semi-modal-close",
+    'button[aria-label="Close"]',
+    'button[aria-label="关闭"]',
+    '[aria-label="Close"]',
+    '[aria-label="关闭"]',
+)
+FRIEND_LIST_EMPTY_ROUNDS = 6
+FRIEND_LIST_EMPTY_WAIT_SECONDS = 1.5
+FRIEND_LIST_READY_TIMEOUT_SECONDS = 60
+# A virtualized list can stop producing rows long before it is exhausted, so
+# these bounds only end the read; they never prove the list was fully read.
+FRIEND_LIST_IDLE_ROUNDS = 5
+FRIEND_LIST_STUCK_ROUNDS = 2
+SCROLL_STEP_PX = 800
+SCROLL_SETTLE_SECONDS = 1.5
+# How long to wait for in-flight user_detail response bodies after the read.
+UID_DRAIN_TIMEOUT_SECONDS = 5
+
+
+def update_collection_progress(new_names_count, no_more_visible, scroll_moved, idle_rounds, stuck_rounds, idle_limit=5, stuck_limit=2):
+    next_idle_rounds = 0 if new_names_count > 0 else idle_rounds + 1
+    next_stuck_rounds = 0 if scroll_moved else stuck_rounds + 1
+    should_stop = no_more_visible or next_idle_rounds >= idle_limit or next_stuck_rounds >= stuck_limit
+    return should_stop, next_idle_rounds, next_stuck_rounds
+
+
+LOGIN_PAGE_TEXT_MARKERS = (
+    "扫码登录",
+    "验证码登录",
+    "密码登录",
+    "登录即代表同意",
+    "打开「抖音APP」",
+)
+
+
+async def looks_like_login_page(page) -> bool:
+    """当前页面是不是登录页。
+
+    创作者中心的登录页不一定有 .login-mask（实测跳过去之后是一个完整的
+    「扫码登录 / 验证码登录 / 密码登录」页面），只按遮罩判断会把掉登录判成
+    「页面结构变化」，巡检里就看不到「该扫码了」这个结论。
+    """
+    try:
+        url = str(getattr(page, "url", "") or "")
+    except Exception:
+        url = ""
+    if "login" in url.lower():
+        return True
+    try:
+        title = await page.title()
+    except Exception:
+        title = ""
+    if any(word in str(title) for word in ("登录", "抖音号")):
+        # 标题里带「登录」基本就是登录页；但「抖音创作者中心」是正常页，别误判
+        if "登录" in str(title):
+            return True
+    try:
+        if await page.locator("input[type='password']").count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        text = await page.evaluate(
+            "() => (document.body ? document.body.innerText : '').slice(0, 1200)"
+        )
+    except Exception:
+        return False
+    body = str(text or "")
+    hits = sum(1 for marker in LOGIN_PAGE_TEXT_MARKERS if marker in body)
+    return hits >= 1
+
+
+async def _ensure_logged_in(page):
+    for selector in LOGIN_MASK_SELECTORS:
+        try:
+            locator = page.locator(selector).first
+            if await locator.count() > 0 and await locator.is_visible():
+                raise FriendRefreshError(
+                    "账号登录已失效，请重新扫码登录",
+                    category=CATEGORY_LOGIN_REQUIRED,
+                )
+        except FriendRefreshError:
+            raise
+        except Exception:
+            continue
+    if await looks_like_login_page(page):
+        raise FriendRefreshError(
+            "账号登录已失效，请重新扫码登录（页面跳到了登录页）",
+            category=CATEGORY_LOGIN_REQUIRED,
+        )
+
+
+async def _dismiss_non_login_dialogs(page):
+    for text in NON_LOGIN_DIALOG_DISMISS_TEXTS:
+        try:
+            locator = page.get_by_text(text, exact=False).first
+            if await locator.count() > 0 and await locator.is_visible():
+                await locator.click(timeout=3000)
+                await asyncio.sleep(1)
+                return True
+        except Exception:
+            continue
+
+    for selector in NON_LOGIN_DIALOG_CLOSE_SELECTORS:
+        try:
+            locator = page.locator(selector).first
+            if await locator.count() > 0 and await locator.is_visible():
+                await locator.click(timeout=3000)
+                await asyncio.sleep(1)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _click_friends_tab(page):
+    await page.wait_for_selector("#sub-app", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
+    try:
+        await page.get_by_role("tab", name="朋友私信", exact=True).click(timeout=5000)
+        return
+    except Exception:
+        pass
+
+    # 新版页面把分类做成了筛选标签（互关 / 粉丝 / 群聊），既不是 role=tab，
+    # 也没有「朋友私信」这个文案。原来的兜底 XPath 只是按位置点
+    # ``div/div/div[1]/div[2]``，点空了也当成功，列表会停在「全部」上，
+    # 好友和群混在一起被写进好友索引。
+    if await click_chat_tab(page, FRIEND_TAB_LABELS):
+        return
+
+    try:
+        await page.get_by_text("朋友私信", exact=True).click(timeout=5000)
+        return
+    except Exception as exc:
+        raise RuntimeError("未找到朋友私信标签") from exc
+
+
+async def _friend_list_dom_summary(page):
+    return await page.evaluate(
+        """() => {
+            const sub = document.querySelector('#sub-app');
+            if (!sub) {
+                return { hasSubApp: false, ulCount: 0, liCount: 0, listItemCount: 0, nameSpanCount: 0, text: '' };
+            }
+            return {
+                hasSubApp: true,
+                ulCount: sub.querySelectorAll('ul').length,
+                liCount: sub.querySelectorAll('li').length,
+                listItemCount: sub.querySelectorAll('[class*="list-item"]').length,
+                nameSpanCount: sub.querySelectorAll('[class*="item-header-name"]').length,
+                text: (sub.innerText || '').split(String.fromCharCode(10)).join(' ').slice(0, 500),
+            };
+        }"""
+    )
+
+
+async def _first_visible_locator(page, selectors):
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = await locator.count()
+            for index in range(min(count, 5)):
+                item = locator.nth(index)
+                if await item.is_visible(timeout=500):
+                    return selector, locator
+        except Exception:
+            continue
+    return "", None
+
+
+async def _wait_for_friend_rows_or_empty(page, timeout_seconds=FRIEND_LIST_READY_TIMEOUT_SECONDS):
+    started_at = asyncio.get_running_loop().time()
+    while asyncio.get_running_loop().time() - started_at < timeout_seconds:
+        await _dismiss_non_login_dialogs(page)
+        selector, locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
+        if locator:
+            logger.debug("Friend list ready via selector %s", selector)
+            return selector, locator
+
+        summary = await _friend_list_dom_summary(page)
+        if int(summary.get("nameSpanCount") or 0) > 0:
+            selector, locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
+            if locator:
+                return selector, locator
+
+        loading_selector, _ = await _first_visible_locator(page, LOADING_SELECTORS)
+        if loading_selector:
+            await asyncio.sleep(FRIEND_LIST_EMPTY_WAIT_SECONDS)
+            continue
+
+        # A genuinely empty friend list is valid; do not turn it into a timeout.
+        text = str(summary.get("text") or "")
+        if any(marker in text for marker in ("暂无", "没有更多")):
+            return "", None
+        await asyncio.sleep(0.5)
+
+    summary = await _friend_list_dom_summary(page)
+    # The chat page loaded but never exposed friend rows: a page/selector change,
+    # not a transport failure.
+    raise FriendRefreshError(
+        "friend list did not become ready within timeout; "
+        f"dom={summary}",
+        category=CATEGORY_STRUCTURE_CHANGED,
+    )
+
+
+async def _wait_for_chat_or_login(page, timeout_seconds=FRIEND_LIST_READY_TIMEOUT_SECONDS):
+    if not timeout_seconds:
+        timeout_seconds = FRIEND_LIST_READY_TIMEOUT_SECONDS
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    while asyncio.get_running_loop().time() < deadline:
+        await _ensure_logged_in(page)
+        try:
+            if await page.locator("#sub-app").count() > 0:
+                return
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    # 超时前再判一次：如果其实是登录页，要报 login_required，不能笼统说结构变化。
+    if await looks_like_login_page(page):
+        raise FriendRefreshError(
+            "账号登录已失效，请重新扫码登录（私信页跳到了登录页）",
+            category=CATEGORY_LOGIN_REQUIRED,
+        )
+    raise FriendRefreshError(
+        "chat page did not load within timeout",
+        category=CATEGORY_STRUCTURE_CHANGED,
+    )
+
+
+async def _read_friend_name(element):
+    """Return the row's nickname, or "" when the row has no nickname node.
+
+    A chat row also renders the last message and its timestamp, so reading the
+    row's first text line turned "16:23" and unread counters into friends.
+    """
+    # 新版 DOM 的 title 外层还包着「续火花天数 + 时间」，必须先走共享解析。
+    name = await conversation_row_name(element)
+    if name:
+        return name
+    for selector in FRIEND_NAME_SELECTORS:
+        try:
+            locator = element.locator(selector).first
+            if await locator.count() == 0:
+                continue
+            name = (await locator.inner_text(timeout=1000)).strip()
+        except Exception:
+            continue
+        if name:
+            return name
+    return ""
+
+
+async def _read_friend_avatar(element):
+    """这一行的头像地址；取不到就返回空串（界面用首字占位）。
+
+    新版是老老实实的 ``<img>``；老版有时把头像画成背景图，两种都认。
+    行里还有「续火花天数」的小图标，所以先按头像容器找，别抓到第一个 img。
+    """
+    try:
+        return str(
+            await element.evaluate(
+                """(el) => {
+                    const img = el.querySelector(
+                      "[class*='avatarContainer'] img, [class*='avatar'] img, img"
+                    );
+                    if (img && img.src) return img.src;
+                    const box = el.querySelector("[class*='avatar'], [class*='Avatar']");
+                    if (box) {
+                        const bg = getComputedStyle(box).backgroundImage || "";
+                        const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
+                        if (match && match[1]) return match[1];
+                    }
+                    return "";
+                }"""
+            )
+            or ""
+        ).strip()
+    except Exception:
+        return ""
+
+
+async def collect_friend_names(page, on_progress=None):
+    await _wait_for_chat_or_login(page)
+    await _click_friends_tab(page)
+    _, target_locator = await _wait_for_friend_rows_or_empty(page)
+    if not target_locator:
+        # The page announced the end of the list before rendering any row: a
+        # genuinely empty friend list, which is a complete read.
+        return FriendScanResult(complete=True)
+
+    found_names = []
+    found_avatars = {}
+    seen_names = set()
+    idle_rounds = 0
+    stuck_rounds = 0
+
+    def result(names, **kwargs):
+        return FriendScanResult(names, avatars=found_avatars, **kwargs)
+
+    while True:
+        _, target_locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
+        if not target_locator:
+            if found_names:
+                return result(found_names, reason="读取过程中好友行消失")
+            raise RuntimeError("好友列表已加载但未找到可读取的好友行")
+
+        target_elements = await target_locator.all()
+        new_names_count = 0
+        for element in target_elements:
+            name = await _read_friend_name(element)
+            if not name or name in seen_names:
+                continue
+            seen_names.add(name)
+            found_names.append(name)
+            new_names_count += 1
+            avatar = await _read_friend_avatar(element)
+            if avatar:
+                found_avatars[name] = avatar
+
+        if on_progress is not None:
+            on_progress(len(found_names))
+
+        no_more_selector, _ = await _first_visible_locator(page, NO_MORE_SELECTORS)
+        if no_more_selector:
+            return result(found_names, complete=True)
+
+        loading_selector, _ = await _first_visible_locator(page, LOADING_SELECTORS)
+        if loading_selector:
+            await asyncio.sleep(SCROLL_SETTLE_SECONDS)
+
+        scrollable_selector, scrollable_element = await first_scrollable_element(
+            page, SCROLLABLE_FRIENDS_SELECTORS
+        )
+        if not scrollable_element:
+            if found_names:
+                return result(found_names, reason="未找到好友列表滚动容器")
+            raise RuntimeError("未找到好友列表滚动容器")
+
+        metrics = await page.evaluate(
+            """(element) => ({
+                clientHeight: element.clientHeight,
+                scrollHeight: element.scrollHeight,
+            })""",
+            scrollable_element,
+        )
+        if int(metrics.get("scrollHeight") or 0) <= int(metrics.get("clientHeight") or 0):
+            # The container has nothing below the viewport, so the virtual list
+            # has already rendered every row: the read provably reached the end.
+            # 必须走 result()：直接构造 FriendScanResult 会把这一轮读到的头像丢掉。
+            return result(found_names, complete=True)
+
+        before_top = await page.evaluate("(element) => element.scrollTop", scrollable_element)
+        await page.evaluate(
+            f"(element) => element.scrollTop += {SCROLL_STEP_PX}",
+            scrollable_element,
+        )
+        await asyncio.sleep(SCROLL_SETTLE_SECONDS)
+        after_top = await page.evaluate("(element) => element.scrollTop", scrollable_element)
+        logger.debug(
+            "Friend list refresh scroll selector=%s before=%s after=%s names=%s",
+            scrollable_selector,
+            before_top,
+            after_top,
+            len(found_names),
+        )
+
+        should_stop, idle_rounds, stuck_rounds = update_collection_progress(
+            new_names_count=new_names_count,
+            no_more_visible=False,
+            scroll_moved=after_top > before_top,
+            idle_rounds=idle_rounds,
+            stuck_rounds=stuck_rounds,
+            idle_limit=FRIEND_LIST_IDLE_ROUNDS,
+            stuck_limit=FRIEND_LIST_STUCK_ROUNDS,
+        )
+        if should_stop:
+            reason = (
+                "列表滚动没有继续推进"
+                if stuck_rounds >= FRIEND_LIST_STUCK_ROUNDS
+                else "连续多轮没有读到新的好友"
+            )
+            return result(found_names, reason=reason)
+
+
+GROUP_TAB_SETTLE_SECONDS = 2.5
+# 旧版标签叫「群消息」，2026-11 改版后叫「群聊」。GROUP_TAB_TEXT 保留给
+# 仍按单个文案调用的地方（bin/probe_chat_dom.py）。
+GROUP_TAB_TEXT = GROUP_TAB_LABELS[0]
+
+
+async def _click_group_tab(page):
+    """切到群会话分类页；页面没有这个分类时返回 False。"""
+    if not await click_chat_tab(page, GROUP_TAB_LABELS):
+        return False
+    await asyncio.sleep(GROUP_TAB_SETTLE_SECONDS)
+    return True
+
+
+async def collect_group_names(page, max_scrolls=40):
+    """读取「群消息」里的群名（只读）。
+
+    和好友列表一致：一直滚到滚不动为止（连续若干轮没有新群名就收工），
+    max_scrolls 只是防死循环的上限。原来固定 6 次，群多了会漏掉靠后的群。
+    """
+    await _wait_for_chat_or_login(page)
+    if not await _click_group_tab(page):
+        return FriendScanResult()
+
+    found = []
+    seen = set()
+    idle_rounds = 0
+    for _ in range(max_scrolls):
+        before_count = len(found)
+        _, locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
+        if not locator:
+            break
+        for element in await locator.all():
+            try:
+                if not await element.is_visible():
+                    continue  # 虚拟列表会渲染隐藏的重复节点
+            except Exception:
+                continue
+            name = await _read_friend_name(element)
+            if name and name not in seen:
+                seen.add(name)
+                found.append(name)
+
+        _, scrollable_element = await first_scrollable_element(page, SCROLLABLE_FRIENDS_SELECTORS)
+        if not scrollable_element:
+            break
+        metrics = await page.evaluate(
+            """(element) => ({clientHeight: element.clientHeight, scrollHeight: element.scrollHeight})""",
+            scrollable_element,
+        )
+        if int(metrics.get("scrollHeight") or 0) <= int(metrics.get("clientHeight") or 0):
+            break
+        before_top = await page.evaluate("(element) => element.scrollTop", scrollable_element)
+        await page.evaluate(f"(element) => element.scrollTop += {SCROLL_STEP_PX}", scrollable_element)
+        await asyncio.sleep(SCROLL_SETTLE_SECONDS)
+        after_top = await page.evaluate("(element) => element.scrollTop", scrollable_element)
+        if after_top <= before_top:
+            break
+        # 连续 2 轮没出现新群名就认为到底了
+        if len(found) == before_count:
+            idle_rounds += 1
+            if idle_rounds >= 2:
+                break
+        else:
+            idle_rounds = 0
+    return FriendScanResult(found)
+
+
+async def _fetch_account_friends_once(
+    account,
+    network_mode,
+    *,
+    auth_only=False,
+    identity_timeout_ms=LOGIN_IDENTITY_TIMEOUT_MS,
+    on_progress=None,
+):
+    cookies = list(account.get("cookies") or [])
+    account_name = str(account.get("username") or account.get("unique_id") or "")
+    playwright = browser = context = page = None
+    lock_handle = lock_path = lock_token = None
+    uid_collector = None
+    try:
+        # Reuse the account's persistent profile so the read drives the same
+        # browser identity as the sender instead of a throwaway cookie context.
+        # The per-account lock is the same one the sender takes, so a send run
+        # that starts mid-refresh waits instead of fighting over the profile.
+        profile_config = normalize_persistent_profile_config(
+            get_config(force_reload=True) or {}
+        )
+        if profile_config["enabled"]:
+            lock_handle, lock_path, lock_token = await acquire_browser_account_lock(
+                account, account_name
+            )
+            playwright, context, _profile_dir = await get_persistent_browser_context(
+                account_profile_name(account),
+                root=profile_config["root"],
+                network_mode=network_mode,
+            )
+            # Mirror the sender's cookie policy instead of always overwriting
+            # whatever session the profile already holds.
+            if profile_config["syncStoredCookiesBeforeRun"]:
+                await context.add_cookies(cookies)
+            elif profile_config["seedCookiesWhenEmpty"]:
+                current = await context.cookies(
+                    ["https://creator.douyin.com/", "https://www.douyin.com/"]
+                )
+                if not any(
+                    cookie.get("name") in AUTH_COOKIE_NAMES for cookie in current
+                ):
+                    await context.add_cookies(cookies)
+        else:
+            playwright, browser = await get_browser(GUI=False, network_mode=network_mode)
+            context = await browser.new_context()
+            await apply_stealth(context)
+            await context.add_cookies(cookies)
+        context.set_default_navigation_timeout(120000)
+        context.set_default_timeout(120000)
+        page = await context.new_page()
+
+        if auth_only:
+            # Only the creator home page exposes the logged-in identity, and a
+            # redirect away from it is itself proof that the session is invalid.
+            await page.goto(CREATOR_HOME_URL, wait_until="commit", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
+            identity = None
+            last_identity_error = None
+            for attempt in range(IDENTITY_READ_ATTEMPTS):
+                # The first attempt gets the full render budget; the retry starts
+                # from a reloaded page, so it gets the cold-render retry budget.
+                budget_ms = (
+                    identity_timeout_ms
+                    if attempt == 0
+                    else min(identity_timeout_ms, IDENTITY_RETRY_BUDGET_MS)
+                )
+                started_at = asyncio.get_running_loop().time()
+                try:
+                    identity = await collect_login_result(
+                        page,
+                        context,
+                        timeout_ms=budget_ms,
+                    )
+                    break
+                except FriendRefreshError:
+                    raise
+                except Exception as exc:
+                    last_identity_error = exc
+                    elapsed_ms = (asyncio.get_running_loop().time() - started_at) * 1000
+                    if _left_creator_host(page):
+                        # The page bounced away from the creator host: the session
+                        # is not usable.
+                        raise FriendRefreshError(
+                            "Cookie 无法登录抖音创作者中心，请重新获取 Cookie",
+                            category=CATEGORY_LOGIN_REQUIRED,
+                        ) from exc
+                    if classify_refresh_error(exc) == CATEGORY_LOGIN_REQUIRED:
+                        # A visible login form is a real answer, not a slow page.
+                        raise _with_category(exc, CATEGORY_LOGIN_REQUIRED) from exc
+                    # Only a failure that came back quickly can be a transient
+                    # blank render; a full-budget timeout means the card needs
+                    # longer than the budget, and a shorter retry cannot fix that.
+                    retryable = elapsed_ms < IDENTITY_RETRY_FAST_FAIL_MS
+                    if attempt + 1 < IDENTITY_READ_ATTEMPTS and retryable:
+                        logger.info(
+                            "Identity read attempt %s failed after %sms (%s); reloading the creator page once",
+                            attempt + 1,
+                            round(elapsed_ms),
+                            type(exc).__name__,
+                        )
+                        try:
+                            await page.reload(
+                                wait_until="commit",
+                                timeout=min(
+                                    FRIEND_LIST_READY_TIMEOUT_SECONDS,
+                                    IDENTITY_RELOAD_TIMEOUT_SECONDS,
+                                ) * 1000,
+                            )
+                        except Exception:
+                            logger.debug("Creator page reload failed", exc_info=True)
+                        continue
+                    # Still on the creator host but the identity did not render: this
+                    # is a slow or changed page, so let the caller try other routes
+                    # instead of blaming the Cookie.
+                    raise _with_category(exc, classify_refresh_error(exc)) from exc
+            if identity is None:
+                raise _with_category(
+                    last_identity_error or RuntimeError("creator identity could not be read"),
+                    classify_refresh_error(last_identity_error),
+                )
+            # Also require the friend private-message page to be readable, so a
+            # session that cannot reach the friend list is not reported healthy.
+            await page.goto(CHAT_PAGE_URL, wait_until="commit", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
+            await _wait_for_chat_or_login(page)
+            return {
+                # Page text only (handle or UID); not an identity proof.
+                "unique_id": normalize_unique_id(identity.get("unique_id")),
+                "display_id": str(identity.get("display_id") or ""),
+                "username": str(identity.get("username") or "").strip(),
+            }
+
+        # Listen (never request) for the page's own friend-profile responses so
+        # the read also learns each friend's uid.
+        uid_collector = UserDetailCollector(account_name).attach(page)
+        await page.goto(CHAT_PAGE_URL, wait_until="commit", timeout=FRIEND_LIST_READY_TIMEOUT_SECONDS * 1000)
+        await asyncio.sleep(1)
+
+        friends = await collect_friend_names(page, on_progress=on_progress)
+        if not isinstance(friends, FriendScanResult):
+            friends = FriendScanResult(friends)
+        await uid_collector.drain(timeout=UID_DRAIN_TIMEOUT_SECONDS)
+        friends.uid_entries = uid_collector.entries()
+        friends.uid_summary = uid_collector.summary()
+        logger.info(
+            "Friend uid collection account=%s responses=%s parsed=%s uids=%s errors=%s",
+            account_name or "unknown",
+            friends.uid_summary.get("responses"),
+            friends.uid_summary.get("parsed"),
+            len(friends.uid_entries),
+            friends.uid_summary.get("errors") or "-",
+        )
+        return friends
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"刷新好友列表失败，请重试：{exc}") from exc
+    finally:
+        if uid_collector is not None:
+            uid_collector.detach()
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                logger.debug("Failed to close friend refresh page", exc_info=True)
+        if context:
+            try:
+                await context.close()
+            except Exception:
+                logger.debug("Failed to close friend refresh context", exc_info=True)
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                logger.debug("Failed to close friend refresh browser", exc_info=True)
+        if playwright:
+            try:
+                await playwright.stop()
+            except Exception:
+                logger.debug("Failed to stop friend refresh Playwright", exc_info=True)
+        if lock_handle is not None:
+            try:
+                release_browser_account_lock(
+                    lock_handle, lock_path, lock_token, account_name
+                )
+            except Exception:
+                logger.debug("Failed to release friend refresh account lock", exc_info=True)
+
+
+async def verify_account_session(account, *, auth_only=False, network_mode=None):
+    """Verify a stored cookie set by actually loading the friend chat page.
+
+    Returns ``{"verified": True, "friends": [...], "identity": {...}}`` when the
+    login state is usable. Raises :class:`FriendRefreshError` with a user
+    actionable category when the login state is not usable or the page could not
+    be read.
+    """
+    cookies = list(account.get("cookies") or [])
+    if not cookies:
+        raise FriendRefreshError(
+            "账号没有保存 Cookie，无法验证登录态",
+            category=CATEGORY_LOGIN_REQUIRED,
+        )
+
+    modes = [network_mode] if network_mode else douyin_network_modes()
+    last_category = CATEGORY_NETWORK_UNAVAILABLE
+    last_error = None
+    for mode in modes:
+        try:
+            payload = await _fetch_account_friends_once(
+                account,
+                mode,
+                auth_only=auth_only,
+            )
+        except FriendRefreshError as exc:
+            if exc.category == CATEGORY_LOGIN_REQUIRED:
+                raise
+            if exc.category == CATEGORY_STRUCTURE_CHANGED:
+                # The page loaded on the creator host but its DOM never rendered
+                # the account card; another egress route cannot change that, so
+                # stop here instead of doubling the wait for the same answer.
+                raise FriendRefreshError(
+                    f"无法读取好友私信页，无法验证登录态：{exc}",
+                    category=CATEGORY_STRUCTURE_CHANGED,
+                ) from exc
+            last_category = exc.category
+            last_error = exc
+            logger.warning("Session verification route=%s failed: %s", mode, exc)
+            continue
+        except RuntimeError as exc:
+            # Raw failures carry their category as an attribute when the detector
+            # already knows it; re-deriving it from the text alone would ignore
+            # that and, for example, burn the other egress route on a page problem.
+            attached = getattr(exc, "category", None)
+            last_category = attached or classify_refresh_error(exc)
+            if last_category == CATEGORY_LOGIN_REQUIRED:
+                raise FriendRefreshError(
+                    str(exc),
+                    category=CATEGORY_LOGIN_REQUIRED,
+                ) from exc
+            if attached == CATEGORY_STRUCTURE_CHANGED or _looks_like_structure_failure(exc):
+                # The page loaded on the creator host but its DOM never rendered
+                # the account card; another egress route cannot change that, so
+                # stop here instead of doubling the wait for the same answer.
+                raise FriendRefreshError(
+                    f"无法读取好友私信页，无法验证登录态：{exc}",
+                    category=CATEGORY_STRUCTURE_CHANGED,
+                ) from exc
+            last_error = exc
+            logger.warning("Session verification route=%s failed: %s", mode, exc)
+            continue
+        except Exception as exc:
+            last_category = classify_refresh_error(exc)
+            last_error = exc
+            logger.warning("Session verification route=%s failed: %s", mode, exc)
+            continue
+        if auth_only:
+            identity = dict(payload or {})
+            friends = []
+        else:
+            friends = list(payload or [])
+            identity = {}
+        logger.info(
+            "Session verification route=%s identity=%s",
+            mode,
+            "resolved" if identity.get("unique_id") else "unresolved",
+        )
+        return {
+            "verified": True,
+            "friends": friends,
+            "identity": identity,
+        }
+
+    raise FriendRefreshError(
+        f"无法读取好友私信页，无法验证登录态：{last_error}",
+        category=last_category,
+    )
+
+
+STRUCTURE_ERROR_MARKERS = (
+    "did not become ready",
+    "did not load",
+    "dom=",
+    "好友列表已加载但未找到",
+    "未找到好友列表滚动容器",
+    "未找到朋友私信标签",
+)
+
+NETWORK_ERROR_MARKERS = (
+    "timeout",
+    "timed out",
+    "net::",
+    "err_",
+    "proxy",
+    "connection",
+    "connect",
+    "dns",
+    "目标计算机积极拒绝",
+    "network",
+    "网络",
+)
+
+LOGIN_ERROR_MARKERS = ("login", "cookie", "scan", "登录", "扫码")
+
+
+def _with_category(error, category):
+    """Attach a category to an error without losing its type or message."""
+    if category == CATEGORY_LOGIN_REQUIRED:
+        return FriendRefreshError(str(error), category=category)
+    try:
+        setattr(error, "category", category)
+        return error
+    except (AttributeError, TypeError):
+        return FriendRefreshError(str(error), category=category)
+
+
+def _left_creator_host(page):
+    """True when the page is no longer on the Douyin creator host."""
+    try:
+        current_url = str(page.url or "")
+    except Exception:
+        return False
+    if not current_url:
+        return False
+    # A failed load leaves Chromium on its own error or blank page; that is a
+    # network problem, not a redirect to the login page.
+    if current_url.startswith(("chrome-error://", "about:")):
+        return False
+    return "creator.douyin.com" not in current_url
+
+
+def _looks_like_structure_failure(exc):
+    """True when the message itself names a page or DOM problem.
+
+    ``classify_refresh_error`` falls back to the structure category for text it
+    does not recognise, so an explicit marker check keeps an unknown error from
+    skipping the remaining egress routes.
+    """
+    text = str(exc or "").lower()
+    return any(marker in text for marker in STRUCTURE_ERROR_MARKERS)
+
+
+def classify_refresh_error(exc):
+    """Map a refresh failure to one of the three user-facing categories.
+
+    Categories are attached where the failure is detected; this helper only
+    classifies raw/unknown errors, and it distinguishes a loaded page with
+    missing DOM from a transport failure.
+    """
+    if isinstance(exc, FriendRefreshError):
+        return exc.category
+    text = str(exc or "").lower()
+    if any(marker in text for marker in STRUCTURE_ERROR_MARKERS):
+        return CATEGORY_STRUCTURE_CHANGED
+    if any(marker in text for marker in LOGIN_ERROR_MARKERS):
+        return CATEGORY_LOGIN_REQUIRED
+    if any(marker in text for marker in NETWORK_ERROR_MARKERS):
+        return CATEGORY_NETWORK_UNAVAILABLE
+    return CATEGORY_STRUCTURE_CHANGED
+
+
+async def fetch_account_friends(account, on_progress=None):
+    cookies = list(account.get("cookies") or [])
+    if not cookies:
+        raise FriendRefreshError(
+            "account has no cookies; scan login QR code first",
+            category=CATEGORY_LOGIN_REQUIRED,
+        )
+
+    modes = douyin_network_modes()
+    last_error = None
+    for index, network_mode in enumerate(modes):
+        try:
+            payload = await _fetch_account_friends_once(
+                account, network_mode, on_progress=on_progress
+            )
+            friends = list(payload or [])
+            complete = bool(getattr(payload, "complete", False))
+            reason = str(getattr(payload, "reason", "") or "")
+            logger.info(
+                "Friend refresh account=%s route=%s count=%s complete=%s "
+                "reason=%s attempt=%s/%s",
+                account.get("username") or account.get("unique_id") or "unknown",
+                network_mode,
+                len(friends),
+                complete,
+                reason or "-",
+                index + 1,
+                len(modes),
+            )
+            if friends or index == len(modes) - 1:
+                return FriendScanResult(
+                    friends,
+                    complete=complete,
+                    reason=reason,
+                    uid_entries=getattr(payload, "uid_entries", ()) or (),
+                    uid_summary=getattr(payload, "uid_summary", None),
+                    # 头像要跟着名字一起回传，否则界面只能显示首字占位。
+                    avatars=getattr(payload, "avatars", None) or {},
+                )
+            logger.warning(
+                "Friend refresh route=%s returned zero friends; trying next route",
+                network_mode,
+            )
+        except FriendRefreshError as exc:
+            if exc.category == CATEGORY_LOGIN_REQUIRED:
+                raise
+            last_error = exc
+            logger.warning("Friend refresh route=%s failed; trying next route: %s", network_mode, exc)
+        except RuntimeError as exc:
+            category = classify_refresh_error(exc)
+            if category == CATEGORY_LOGIN_REQUIRED:
+                raise FriendRefreshError(str(exc), category=category) from exc
+            last_error = _with_category(exc, category)
+            logger.warning("Friend refresh route=%s failed; trying next route: %s", network_mode, exc)
+        except Exception as exc:
+            last_error = _with_category(exc, classify_refresh_error(exc))
+            logger.warning("Friend refresh route=%s failed; trying next route: %s", network_mode, exc)
+    raise FriendRefreshError(
+        f"friend refresh failed after routes {modes}: {last_error}",
+        category=classify_refresh_error(last_error),
+    )
+

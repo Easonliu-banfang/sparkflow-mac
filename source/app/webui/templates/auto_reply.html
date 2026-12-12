@@ -1,0 +1,573 @@
+{% extends "base.html" %}
+
+{% block nav_key %}auto_reply{% endblock %}
+{% block page_key %}auto_reply{% endblock %}
+{% block title %}智能回复{% endblock %}
+
+{% block eyebrow %}{% endblock %}
+{% block page_title %}智能回复{% endblock %}
+{% block page_sub %}<p class="page-sub">每个抖音账号一块，逐个切换要自动回复的好友与群聊；点卡片空白处单独设置它的模型、提示词与安全规则。</p>{% endblock %}
+
+{% block content %}
+{% set settings = auto_reply %}
+{% set accounts = auto_state.accounts or [] %}
+
+{% set kw_defaults = ["转账", "借钱", "借我", "验证码", "银行卡", "密码", "身份证", "支付宝", "微信支付"] %}
+{% set defaults_map = {} %}
+{% for acc in accounts %}
+{% set _ = defaults_map.update({acc.unique_id: {
+  "model": acc.model or "",
+  "prompt": acc.systemPrompt or (settings.systemPrompt or ""),
+  "keywords": acc.ignoreKeywords or kw_defaults,
+  "policy": acc.groupReplyPolicy or (settings.groupReplyPolicy or "smart")
+}}) %}
+{% endfor %}
+{% set conv_map = {} %}
+{% for acc in accounts %}
+{% for name, entry in (acc.configs or {}).items() %}
+{% set _ = conv_map.update({acc.unique_id ~ "|" ~ name: {
+  "model": entry.model or "",
+  "prompt": entry.systemPrompt or "",
+  "keywords": entry.ignoreKeywords or [],
+  "policy": entry.groupReplyPolicy or "",
+  "enabled": (entry.enabled if entry.enabled is defined else true),
+  "isGroup": (name in acc.groups)
+}}) %}
+{% endfor %}
+{% endfor %}
+
+<div class="settings-layout">
+  <nav class="settings-nav" aria-label="按账号查看">
+    <a href="#account-{{ accounts[0].unique_id if accounts else '' }}" class="settings-nav-link is-active" data-view-link="accounts">
+      <i data-lucide="users"></i><span>抖音账号（{{ accounts|length }}）</span>
+    </a>
+    {% for acc in accounts %}
+    <a href="#account-{{ acc.unique_id }}" class="settings-nav-account">
+      <span class="nav-avatar">{{ acc.name[:1] }}{% if acc.avatar %}<img src="{{ acc.avatar }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+      <span class="nav-account-name">{{ acc.name }}</span>
+      {% if not acc.enabled %}<span class="nav-badge">停用</span>{% endif %}
+    </a>
+    {% endfor %}
+    <a href="#api-settings" class="settings-nav-link" data-view-link="api">
+      <i data-lucide="sparkles"></i><span>智能回复接口</span>
+    </a>
+  </nav>
+
+  <div>
+    <!-- ================= 智能回复接口（全局） ================= -->
+    <div data-view="api" hidden>
+    <section class="card settings-section" id="api-settings" data-keep-open>
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="sparkles"></i>智能回复接口</h2>
+          <p>全局共用项：接口、模型与默认话术。账号和会话级的开关、模型、提示词在下面各卡里单独设置，会覆盖这里的默认。</p>
+        </div>
+      </div>
+      <form method="post" action="/ops/auto-reply" class="form-stack" data-autosave>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="send-step">
+          <h4 class="send-step-title"><span class="send-step-no">1</span>接口</h4>
+          <div class="form-grid">
+            <label class="field">
+              <span>API Key</span>
+              <input type="text" name="apiKey" value="{{ settings.apiKey or '' }}" placeholder="粘贴你的 Key" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="field">
+              <span>接口地址</span>
+              <input type="text" name="baseUrl" value="{{ settings.baseUrl or '' }}" placeholder="https://api.deepseek.com">
+            </label>
+          </div>
+        </div>
+        <div class="send-step">
+          <div class="send-step-head">
+            <h4 class="send-step-title"><span class="send-step-no">2</span>模型与节奏</h4>
+            <button type="button" class="button button-quiet button-sm" id="modelProbe">
+              <i data-lucide="plug-zap"></i><span>检测可用模型</span>
+            </button>
+          </div>
+          <p class="field-hint" id="modelProbeState"></p>
+          <div class="form-grid">
+            <label class="field">
+              <span>默认模型</span>
+              <select name="model" data-model-select data-current="{{ settings.model or '' }}">
+                <option value="{{ settings.model or '' }}">{{ settings.model or '未设置' }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>扫描间隔（秒）</span>
+              <input type="number" name="pollSeconds" min="2" max="60" value="{{ settings.pollSeconds or 3 }}">
+            </label>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>回复最长字数</span>
+              <input type="number" name="maxChars" min="10" max="200" value="{{ settings.maxChars or 60 }}">
+            </label>
+            <label class="field">
+              <span>上下文消息条数</span>
+              <input type="number" name="historyMessages" min="2" max="100" value="{{ settings.historyMessages or 50 }}">
+            </label>
+          </div>
+        </div>
+        <div class="send-step">
+          <h4 class="send-step-title"><span class="send-step-no">3</span>默认话术与安全规则</h4>
+          <label class="field">
+            <span>默认提示词</span>
+            <textarea name="systemPrompt" rows="4" placeholder="留空则用系统内置提示词">{{ settings.systemPrompt or "" }}</textarea>
+          </label>
+          <label class="field">
+            <span>安全规则：命中即不回复的关键词（每行一个）</span>
+            <textarea name="ignoreKeywords" rows="3" placeholder="留空则不启用">{{ (settings.ignoreKeywords or kw_defaults)|join('\n') }}</textarea>
+          </label>
+        </div>
+      </form>
+    </section>
+    </div>
+
+    <div data-view="accounts">
+    {% if not accounts %}
+    <section class="card settings-section">
+      <p class="notice-inline">
+        <i data-lucide="info"></i>
+        <span>没有启用中的账号，请先到 <a href="/accounts">账号与登录</a> 启用一个。</span>
+      </p>
+    </section>
+    {% endif %}
+
+    {% for acc in accounts %}
+    <section class="card settings-section account-section" id="account-{{ acc.unique_id }}" data-keep-open>
+      <div class="card-head">
+        <div class="account-head">
+          <span class="account-avatar">
+            {{ acc.name[:1] }}
+            {% if acc.avatar %}<img src="{{ acc.avatar }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}
+          </span>
+          <div>
+            <h2>{{ acc.name }}</h2>
+            <p class="account-meta">
+              {% if not acc.enabled %}<span class="pill warning">自动回复已停用</span>{% endif %}
+              <span class="account-meta-item">{{ acc.friends|length }} 个聊过天的好友 · {{ acc.groups|length }} 个群</span>
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div class="channel-head">
+        <div class="channel-head-copy">
+          <h3><i data-lucide="message-circle"></i>自动回复</h3>
+          <p>这个账号下开着开关的好友/群有新消息时，生成一条回复发过去。</p>
+        </div>
+        <div class="channel-actions">
+          <form method="post" action="/ops/auto-reply/account/toggle" data-switch-form>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="account" value="{{ acc.unique_id }}">
+            <input type="hidden" name="enabled" value="{% if acc.enabled %}on{% endif %}" data-switch-value>
+            <button
+              type="button"
+              class="switch{% if acc.enabled %} is-on{% endif %}"
+              role="switch"
+              aria-checked="{{ 'true' if acc.enabled else 'false' }}"
+              aria-label="这个账号的自动回复{% if acc.enabled %}已开启{% else %}已关闭{% endif %}，点击切换"
+              data-switch-name="这个账号的自动回复"
+              data-switch
+            >
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </form>
+          <span class="switch-status" data-switch-status></span>
+        </div>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">1</span>目标会话</h4>
+        <p class="field-hint">开关打开 = 有新消息就回复；点卡片空白处可以单独设置它的模型、提示词和安全规则。</p>
+
+        {% if acc.groups %}
+        <div class="conv-target-group">
+          <p class="conv-target-title">群聊（{{ acc.groups|length }}）</p>
+          <div class="conv-target-grid">
+            {% for name in acc.groups %}
+            {% set entry = acc.configs.get(name) or {} %}
+            {% set on = entry.enabled if entry.enabled is defined else false %}
+            <div
+              class="conv-card"
+              role="button"
+              tabindex="0"
+              data-conv-open
+              data-account="{{ acc.unique_id }}"
+              data-name="{{ name }}"
+              data-group="1"
+            >
+              <span class="conv-avatar">{{ name[:1] }}{% if acc.avatars.get(name) %}<img src="{{ acc.avatars.get(name) }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+              <span class="conv-card-main">
+                <span class="conv-card-name">{{ name }}</span>
+                <span class="conv-card-kind">{% if entry %}已单独设置{% else %}未单独设置{% endif %}</span>
+              </span>
+              <form method="post" action="/ops/auto-reply/conversation" data-switch-form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="account" value="{{ acc.unique_id }}">
+                <input type="hidden" name="name" value="{{ name }}">
+                <input type="hidden" name="isGroup" value="1">
+                <input type="hidden" name="action" value="toggle">
+                <input type="hidden" name="enabled" value="{% if on %}on{% endif %}" data-switch-value>
+                <button
+                  type="button"
+                  class="switch{% if on %} is-on{% endif %}"
+                  role="switch"
+                  aria-checked="{{ 'true' if on else 'false' }}"
+                  aria-label="{{ name }}{% if on %}已开启{% else %}已关闭{% endif %}，点击切换"
+                  data-switch-name="{{ name }}"
+                  data-switch
+                >
+                  <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+                </button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% if acc.friends %}
+        <div class="conv-target-group">
+          <p class="conv-target-title">好友私信（{{ acc.friends|length }}）<span class="conv-target-note">只列互关且聊过天的人</span></p>
+          <div class="conv-target-grid">
+            {% for name in acc.friends %}
+            {% set entry = acc.configs.get(name) or {} %}
+            {% set on = entry.enabled if entry.enabled is defined else false %}
+            <div
+              class="conv-card"
+              role="button"
+              tabindex="0"
+              data-conv-open
+              data-account="{{ acc.unique_id }}"
+              data-name="{{ name }}"
+              data-group="0"
+            >
+              <span class="conv-avatar">{{ name[:1] }}{% if acc.avatars.get(name) %}<img src="{{ acc.avatars.get(name) }}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">{% endif %}</span>
+              <span class="conv-card-main">
+                <span class="conv-card-name">{{ name }}</span>
+                <span class="conv-card-kind">{% if entry %}已单独设置{% else %}未单独设置{% endif %}</span>
+              </span>
+              <form method="post" action="/ops/auto-reply/conversation" data-switch-form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="account" value="{{ acc.unique_id }}">
+                <input type="hidden" name="name" value="{{ name }}">
+                <input type="hidden" name="isGroup" value="">
+                <input type="hidden" name="action" value="toggle">
+                <input type="hidden" name="enabled" value="{% if on %}on{% endif %}" data-switch-value>
+                <button
+                  type="button"
+                  class="switch{% if on %} is-on{% endif %}"
+                  role="switch"
+                  aria-checked="{{ 'true' if on else 'false' }}"
+                  aria-label="{{ name }}{% if on %}已开启{% else %}已关闭{% endif %}，点击切换"
+                  data-switch-name="{{ name }}"
+                  data-switch
+                >
+                  <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+                </button>
+              </form>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        {% if not acc.groups and not acc.friends %}
+        <p class="notice-inline">
+          <i data-lucide="info"></i>
+          <span>还没有扫到这个账号的会话。打开开关跑一轮后，这里会出现聊过天的好友与群聊。</span>
+        </p>
+        {% endif %}
+      </div>
+    </section>
+    {% endfor %}
+
+
+    <p class="muted compact">检测到的新消息会进入「执行进度 → 进行中」排队，按发起时间逐个回复；发送成功后转入「运行历史」永久保存。</p>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 单会话配置弹窗 ================= -->
+<dialog class="conv-modal" id="convModal">
+  <form id="convModalForm" method="post" action="/ops/auto-reply/conversation">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="account" id="cmAccount">
+    <input type="hidden" name="name" id="cmName">
+    <input type="hidden" name="isGroup" id="cmIsGroup">
+    <input type="hidden" name="action" value="save">
+    <input type="hidden" name="enabled" id="cmEnabled">
+
+    <header class="conv-modal-head">
+      <span class="conv-avatar conv-avatar-lg" id="cmAvatar"></span>
+      <div class="conv-modal-titles">
+        <h3 id="cmTitle">会话</h3>
+        <p id="cmKind">群聊</p>
+      </div>
+      <button type="button" class="conv-modal-close" data-modal-close aria-label="关闭">✕</button>
+    </header>
+
+    <div class="conv-modal-body">
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">1</span>模型</h4>
+        <label class="field">
+          <span>用哪个模型生成回复</span>
+          <select name="model" id="cmModel" data-model-select>
+          </select>
+        </label>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">2</span>提示词</h4>
+        <label class="field">
+          <span>这个会话专属的提示词</span>
+          <textarea name="systemPrompt" id="cmPrompt" rows="6" placeholder="留空则用全局默认提示词"></textarea>
+        </label>
+      </div>
+
+      <div class="send-step">
+        <h4 class="send-step-title"><span class="send-step-no">3</span><span id="cmRulesTitle">语境与安全规则</span></h4>
+        <label class="field" id="cmPolicyField" data-group-only>
+          <span>群聊语境判断</span>
+          <select name="groupReplyPolicy" id="cmPolicy">
+            <option value="smart">只回 @我 / 提到我的消息</option>
+            <option value="all">有消息就回复</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>安全规则：命中即不回复的关键词（每行一个）</span>
+          <textarea name="ignoreKeywords" id="cmKeywords" rows="3" placeholder="留空则用全局默认关键词"></textarea>
+        </label>
+      </div>
+    </div>
+
+    <footer class="conv-modal-actions">
+      <button type="button" class="button button-quiet button-sm" id="cmReset">清除单独设置</button>
+      <span class="conv-save-state" id="cmState" data-tone=""></span>
+      <span class="conv-modal-spacer"></span>
+      <button type="button" class="button button-quiet button-sm" data-modal-close>取消</button>
+      <button type="submit" class="button button-primary button-sm">保存</button>
+    </footer>
+  </form>
+</dialog>
+
+<script type="application/json" id="convData">{{ {"configs": conv_map, "defaults": defaults_map} | tojson }}</script>
+
+<script>
+(() => {
+  // 兜底列表必须和接口真实返回的一致，否则下拉会显示一个根本不存在的模型，
+  // 用户以为改好了，保存时又写回旧名字。
+  const FALLBACK = ["deepseek-flash", "glm-5.3", "kimi-k3", "sensenova-6.8-flash", "sensenova-6.8-flash-lite", "sensenova-u1.6-lite"];
+  const selects = () => Array.from(document.querySelectorAll("[data-model-select]"));
+  const fill = (models) => {
+    selects().forEach((select) => {
+      const current = select.dataset.current || select.value || "";
+      const head = "";
+      const list = models.slice();
+      // 当前保存的模型如果不在可用列表里，保留它并标出「不可用」，
+      // 绝不偷偷换成别的名字——否则一保存就把旧模型又写回去了。
+      if (current && list.indexOf(current) < 0) list.unshift(current);
+      select.innerHTML = head + list.map((m) => {
+        const tag = models.indexOf(m) < 0 ? "（不可用）" : "";
+        return '<option value="' + m + '">' + m + tag + "</option>";
+      }).join("");
+      if (current) select.value = current;
+    });
+  };
+  fill(FALLBACK);
+  window.__fillModels = fill;
+
+  const probe = document.getElementById("modelProbe");
+  const stateEl = document.getElementById("modelProbeState");
+  const setState = (text, tone) => {
+    if (!stateEl) return;
+    stateEl.textContent = text || "";
+    stateEl.dataset.tone = tone || "";
+  };
+  if (!probe) return;
+  probe.addEventListener("click", async () => {
+    const form = document.querySelector("#api-settings form");
+    if (!form) return;
+    const token = (form.querySelector("input[name=csrf_token]") || {}).value || "";
+    const body = new FormData();
+    body.append("csrf_token", token);
+    body.append("apiKey", (form.querySelector("input[name=apiKey]") || {}).value || "");
+    body.append("baseUrl", (form.querySelector("input[name=baseUrl]") || {}).value || "");
+    setState("检测中…", "busy");
+    try {
+      const resp = await fetch("/ops/auto-reply/models", {
+        method: "POST", body, credentials: "same-origin",
+        headers: { "X-Requested-With": "XMLHttpRequest" },
+      });
+      const data = await resp.json();
+      if (!data.ok) {
+        setState("不可用：" + (data.error || "未知错误"), "bad");
+        return;
+      }
+      if (!data.models || !data.models.length) {
+        setState("接口可用，但没有返回任何模型", "bad");
+        return;
+      }
+      fill(data.models);
+      setState("接口可用 · 共 " + data.models.length + " 个模型，下拉已刷新", "ok");
+    } catch (err) {
+      setState("检测失败：" + (err && err.message ? err.message : err), "bad");
+    }
+  });
+})();
+</script>
+<script>
+(() => {
+  const links = Array.from(document.querySelectorAll("[data-view-link]"));
+  const views = Array.from(document.querySelectorAll("[data-view]"));
+  const show = (name) => {
+    views.forEach((view) => { view.hidden = view.dataset.view !== name; });
+    links.forEach((link) => {
+      link.classList.toggle("is-active", link.dataset.viewLink === name);
+    });
+  };
+  // 账号头像链接：在「智能回复接口」视图下点也要切回账号视图再定位
+  document.querySelectorAll('a[href^="#account-"]:not([data-view-link])').forEach((link) => {
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      show("accounts");
+      const target = document.querySelector(link.getAttribute("href"));
+      if (target) target.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+  });
+
+  links.forEach((link) => {
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      show(link.dataset.viewLink);
+      if (link.dataset.viewLink === "accounts" && link.getAttribute("href").length > 1) {
+        const target = document.querySelector(link.getAttribute("href"));
+        if (target) target.scrollIntoView({ block: "start", behavior: "smooth" });
+      }
+    });
+  });
+
+  const dataEl = document.getElementById("convData");
+  const dialog = document.getElementById("convModal");
+  const form = document.getElementById("convModalForm");
+  if (!dataEl || !dialog || !form) return;
+
+  let store = {};
+  let defaults = {};
+  try {
+    const parsed = JSON.parse(dataEl.textContent || "{}");
+    store = parsed.configs || {};
+    defaults = parsed.defaults || {};
+  } catch (e) {
+    store = {};
+    defaults = {};
+  }
+
+  const $ = (id) => document.getElementById(id);
+  const stateEl = $("cmState");
+
+  const setState = (text, tone) => {
+    if (!stateEl) return;
+    stateEl.textContent = text || "";
+    stateEl.dataset.tone = tone || "";
+  };
+
+  const openFor = (card) => {
+    const account = card.dataset.account || "";
+    const name = card.dataset.name || "";
+    const isGroup = card.dataset.group === "1";
+    const key = account + "|" + name;
+    const entry = store[key] || {};
+
+    $("cmAccount").value = account;
+    $("cmName").value = name;
+    $("cmIsGroup").value = isGroup ? "1" : "";
+    // 开/关由卡片上的开关负责，弹窗里只负责内容设置，这里把当前状态带上
+    $("cmEnabled").value = entry.enabled === false ? "" : "on";
+
+    $("cmTitle").textContent = name;
+    $("cmKind").textContent = isGroup ? "群聊" : "好友私信";
+    $("cmAvatar").innerHTML = card.querySelector(".conv-avatar").innerHTML;
+
+    // 没有单独设置时，把账号默认值直接填进来，别让用户面对空白
+    const fallback = defaults[account] || {};
+    $("cmModel").value = entry.model || fallback.model || "";
+    $("cmPrompt").value = entry.prompt || fallback.prompt || "";
+    $("cmPolicy").value = entry.policy || fallback.policy || "";
+    $("cmKeywords").value = (entry.keywords && entry.keywords.length
+      ? entry.keywords
+      : (fallback.keywords || [])
+    ).join("\n");
+    $("cmPolicyField").hidden = !isGroup;
+    const rulesTitle = $("cmRulesTitle");
+    if (rulesTitle) rulesTitle.textContent = isGroup ? "语境与安全规则" : "安全规则";
+    $("cmReset").hidden = !entry || Object.keys(entry).length === 0;
+    setState("", "");
+    dialog.showModal();
+  };
+
+  document.querySelectorAll("[data-conv-open]").forEach((card) => {
+    card.addEventListener("click", (event) => {
+      // 开关自己的表单不触发弹窗
+      if (event.target.closest("form")) return;
+      openFor(card);
+    });
+    card.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.target.closest("form")) return;
+      event.preventDefault();
+      openFor(card);
+    });
+  });
+
+  dialog.querySelectorAll("[data-modal-close]").forEach((btn) => {
+    btn.addEventListener("click", () => dialog.close());
+  });
+
+  const submit = async (action) => {
+    const account = $("cmAccount").value;
+    const name = $("cmName").value;
+    if (!account || !name) return;
+    form.elements.action.value = action;
+    setState("保存中…", "busy");
+    const body = new FormData(form);
+    try {
+      const resp = await fetch(form.getAttribute("action"), {
+        method: "POST",
+        body,
+        credentials: "same-origin",
+        headers: { "X-Requested-With": "XMLHttpRequest", Accept: "application/json" },
+      });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const payload = await resp.json().catch(() => ({}));
+      const key = account + "|" + name;
+      if (action === "reset") {
+        delete store[key];
+        setState("已恢复账号默认", "ok");
+      } else {
+        store[key] = {
+          model: $("cmModel").value,
+          prompt: $("cmPrompt").value.trim(),
+          keywords: $("cmKeywords").value.split("\n").map((s) => s.trim()).filter(Boolean),
+          policy: $("cmPolicy").value,
+          enabled: $("cmEnabled").value === "on",
+          isGroup: $("cmIsGroup").value === "1",
+        };
+        setState(payload.message || "已保存", "ok");
+      }
+      setTimeout(() => dialog.close(), 700);
+    } catch (err) {
+      setState("保存失败：" + (err && err.message ? err.message : err), "bad");
+    }
+  };
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submit("save");
+  });
+  $("cmReset").addEventListener("click", () => submit("reset"));
+})();
+</script>
+{% endblock %}

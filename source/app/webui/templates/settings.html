@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+
+{% block nav_key %}settings{% endblock %}
+{% block page_key %}settings{% endblock %}
+{% block title %}设置{% endblock %}
+
+{% block page_title %}设置{% endblock %}
+{% block page_sub %}<p class="page-sub">本机模式：没有登录密码，只有本机用户名。运维操作、系统参数与推送通知都在这里；发送相关设置已移到「续火花」。</p>{% endblock %}
+
+{% block content %}
+{% if is_admin %}
+{% set summary = ops.send_console.summary %}
+{% set total = summary.total_targets or 0 %}
+<div class="settings-layout">
+  <nav class="settings-nav" aria-label="设置分区">
+    <a href="#ops"><i data-lucide="wrench"></i>运维操作</a>
+    <a href="#system"><i data-lucide="server-cog"></i>系统</a>
+    <a href="#notify"><i data-lucide="bell"></i>推送通知</a>
+    <a href="#local"><i data-lucide="user-round"></i>本机</a>
+  </nav>
+
+  <div>
+    <section class="card settings-section" id="ops">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="wrench"></i>运维操作</h2>
+          <p>手动触发发送、维护备用代理。任务运行中时发送类按钮会自动禁用。</p>
+        </div>
+        <a class="section-link" href="/ops/logs">运行日志<i data-lucide="arrow-right"></i></a>
+      </div>
+      <div class="ops-grid">
+        <form
+          method="post"
+          action="/ops/run-failed"
+          data-confirm-title="补发异常目标"
+          data-confirm="将补发 {{ summary.today_attention_targets }} 个异常目标。确认继续吗？"
+          data-confirm-accept="开始补发"
+          data-confirm-tone="primary"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-quiet" type="submit" data-action-count-source="attention" {% if ops.task_lock.running or summary.today_attention_targets == 0 %}disabled{% endif %}>
+            <i data-lucide="rotate-ccw"></i><span>补发异常</span>
+          </button>
+        </form>
+        <form
+          method="post"
+          action="/ops/run-now"
+          data-confirm-title="全部重发"
+          data-confirm="将向全部 {{ total }} 个目标再次发送消息。确认继续吗？"
+          data-confirm-accept="确认全部重发"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-quiet" type="submit" data-disable-while-running data-action-count-source="total" {% if ops.task_lock.running or total == 0 %}disabled{% endif %}>
+            <i data-lucide="send"></i><span>全部重发</span>
+          </button>
+        </form>
+        <form method="post" action="/ops/proxy/refresh">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-quiet" type="submit"><i data-lucide="cloud-download"></i><span>刷新代理订阅</span></button>
+        </form>
+        <form
+          method="post"
+          action="/ops/proxy/restart"
+          data-confirm-title="重启代理容器"
+          data-confirm="重启期间登录浏览器和备用网络可能短暂断网。确认继续吗？"
+          data-confirm-accept="确认重启"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="button button-danger" type="submit"><i data-lucide="power"></i><span>重启代理</span></button>
+        </form>
+      </div>
+    </section>
+
+    <section class="card settings-section" id="system">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="server-cog"></i>系统</h2>
+          <p>路径、登录工作区接口与网络出口。</p>
+        </div>
+      </div>
+      <form method="post" action="/settings" class="form-stack" data-autosave>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <label class="field"><span>Compose 根目录</span><input type="text" name="compose_root" value="{{ app_settings.compose_root }}"></label>
+          <label class="field"><span>任务日志文件</span><input type="text" name="ops_log_file" value="{{ app_settings.ops_log_file }}"></label>
+          <label class="field"><span>代理刷新脚本</span><input type="text" name="proxy_refresh_script" value="{{ app_settings.proxy_refresh_script }}"></label>
+          <label class="field"><span>登录桌面 API</span><input type="text" name="login_desktop_api_url" value="{{ app_settings.login_desktop_api_url }}"></label>
+          <label class="field">
+            <span>抖音网络出口</span>
+            <select name="douyin_network_mode">
+              <option value="direct" {% if app_settings.douyin_network_mode|default("direct") == "direct" %}selected{% endif %}>直连（默认）</option>
+              <option value="mihomo" {% if app_settings.douyin_network_mode == "mihomo" %}selected{% endif %}>Mihomo（高级）</option>
+            </select>
+          </label>
+          <label class="field"><span>Mihomo 代理地址</span><input type="text" name="douyin_proxy_url" value="{{ app_settings.douyin_proxy_url|default("http://proxy:7890") }}" placeholder="http://proxy:7890"><small>仅在选择 Mihomo 时使用。</small></label>
+          <label class="field"><span>Web 控制台端口</span><input type="number" min="1" max="65535" name="ui_port" value="{{ app_settings.ui_port }}"></label>
+        </div>
+        <p class="autosave-hint" data-autosave-state>修改后自动保存</p>
+      </form>
+    </section>
+
+
+    {% set sys_notify = notify_system if notify_system is defined else {"enabled": True, "autoReply": True, "streak": True, "groupPing": True, "sound": True} %}
+    <section class="card settings-section" id="notify">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="bell"></i>系统消息推送</h2>
+          <p>通过 macOS 通知中心推送结果，不再使用第三方机器人。仅管理员可见。</p>
+        </div>
+      </div>
+
+      <form method="post" action="/settings/notifications" class="form-stack" data-autosave>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <label class="field">
+            <span>总开关</span>
+            <select name="system_enabled">
+              <option value="on" {% if sys_notify.enabled %}selected{% endif %}>开启系统通知</option>
+              <option value="" {% if not sys_notify.enabled %}selected{% endif %}>关闭</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>提示音</span>
+            <select name="system_sound">
+              <option value="on" {% if sys_notify.sound %}selected{% endif %}>有声音</option>
+              <option value="" {% if not sys_notify.sound %}selected{% endif %}>静音</option>
+            </select>
+          </label>
+        </div>
+
+        <fieldset>
+          <legend>推送哪些结果</legend>
+          <label class="check"><input type="checkbox" name="system_autoReply" {% if sys_notify.autoReply %}checked{% endif %}><span>自动回复：会话名、对方原话、实际发出的回复（含附加声明）</span></label>
+          <label class="check"><input type="checkbox" name="system_streak" {% if sys_notify.streak %}checked{% endif %}><span>好友续火花：目标总数、成功数、失败数与失败对象</span></label>
+          <label class="check"><input type="checkbox" name="system_groupPing" {% if sys_notify.groupPing %}checked{% endif %}><span>群聊保活：成功发送的群与失败原因</span></label>
+        </fieldset>
+
+        <p class="autosave-hint" data-autosave-state>修改后自动保存</p>
+      </form>
+
+      <div class="notify-tests">
+        <form method="post" action="/settings/notifications/test" class="form-actions">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="channel" value="system">
+          <button class="button button-quiet" type="submit"><i data-lucide="bell-ring"></i><span>发送测试通知</span></button>
+          <p class="muted compact">测试使用已保存的配置；通知会出现在右上角通知中心。</p>
+        </form>
+      </div>
+    </section>
+
+    <section class="card settings-section" id="local">
+      <div class="card-head">
+        <div>
+          <h2><i data-lucide="user-round"></i>本机</h2>
+          <p>这台机器只有你在用，控制台不再需要登录密码：打开就是你的身份，改个名字就行。</p>
+        </div>
+        <span class="pill success">免登录</span>
+      </div>
+      <form method="post" action="/account/username" class="form-stack" data-autosave>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="form-grid">
+          <label class="field">
+            <span>本机用户名</span>
+            <input type="text" name="username" value="{{ current_user }}" required maxlength="40" placeholder="显示在左下角的名字">
+            <small>只影响界面显示，不参与任何登录校验。</small>
+          </label>
+        </div>
+        <div class="form-actions"><button class="button button-primary" type="submit"><i data-lucide="check"></i><span>保存用户名</span></button></div>
+      </form>
+      <p class="muted compact">控制台只监听 127.0.0.1，同一局域网的其他设备访问不到，所以不需要密码。要给别人用，请把机器本身管好。</p>
+    </section>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
