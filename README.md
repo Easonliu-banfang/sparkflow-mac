@@ -85,19 +85,6 @@
 
 ---
 
-## 界面预览
-
-以下为**上游项目演示截图**，不是本机账号数据；亮/暗主题均来自上游示例资源。
-
-<table>
-  <tr>
-    <td align="center"><b>亮色主题</b><br><img src="docs/images/demo-light.png" alt="亮色主题演示" width="480"></td>
-    <td align="center"><b>暗色主题</b><br><img src="docs/images/demo-dark.png" alt="暗色主题演示" width="480"></td>
-  </tr>
-</table>
-
----
-
 ## 仓库结构
 
 ```text
@@ -107,7 +94,7 @@
 ├── NOTICE                      上游贡献者声明
 ├── README.md
 ├── docs/
-│   └── images/                 架构图、通道图、演示截图
+│   └── images/                 架构图、通道图
 ├── installer/
 │   └── 火花助手.app.zip        macOS 菜单栏壳安装包
 └── source/
