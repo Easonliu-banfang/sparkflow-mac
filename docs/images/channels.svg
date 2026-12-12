@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-label="按账号独立的三条发送通道">
+  <defs>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f97316"/><stop offset="1" stop-color="#ec4899"/></linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0ea5e9"/><stop offset="1" stop-color="#6366f1"/></linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#14b8a6"/></linearGradient>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#64748b"/></marker>
+  </defs>
+  <rect width="1200" height="520" rx="20" fill="#0b1020"/>
+  <text x="40" y="48" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" fill="#e5e7eb">按账号独立，三条通道互不串线</text>
+  <text x="40" y="76" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="14" fill="#94a3b8">稳定主键 account_ref；抖音号改名不会丢配置与发送记录</text>
+
+  <g font-family="PingFang SC, Microsoft YaHei, sans-serif">
+    <g transform="translate(40,120)">
+      <rect width="220" height="80" rx="16" fill="url(#accent)"/>
+      <text x="110" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#fff">账号 A</text>
+      <text x="110" y="60" text-anchor="middle" font-size="13" fill="#fff">account_ref · 独立档案</text>
+    </g>
+    <g transform="translate(40,230)">
+      <rect width="220" height="80" rx="16" fill="url(#blue)"/>
+      <text x="110" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#fff">账号 B</text>
+      <text x="110" y="60" text-anchor="middle" font-size="13" fill="#fff">account_ref · 独立档案</text>
+    </g>
+    <g transform="translate(40,340)">
+      <rect width="220" height="80" rx="16" fill="url(#green)"/>
+      <text x="110" y="34" text-anchor="middle" font-size="18" font-weight="700" fill="#fff">账号 C</text>
+      <text x="110" y="60" text-anchor="middle" font-size="13" fill="#fff">account_ref · 独立档案</text>
+    </g>
+
+    <g transform="translate(360,125)">
+      <rect width="240" height="300" rx="18" fill="#111827" stroke="#334155"/>
+      <text x="120" y="40" text-anchor="middle" font-size="19" font-weight="700" fill="#fb923c">① 好友续火花</text>
+      <text x="24" y="82" font-size="14" fill="#cbd5e1">· 消息变体 / 文字 + 表情</text>
+      <text x="24" y="118" font-size="14" fill="#cbd5e1">· 随机间隔与顺序</text>
+      <text x="24" y="154" font-size="14" fill="#cbd5e1">· 按账号发送时段</text>
+      <text x="24" y="190" font-size="14" fill="#cbd5e1">· 发送账本与失败分类</text>
+      <text x="24" y="226" font-size="14" fill="#cbd5e1">· 重命名对账（uid 绑定）</text>
+      <rect x="24" y="252" width="192" height="30" rx="10" fill="#7c2d12" opacity="0.55"/>
+      <text x="120" y="272" text-anchor="middle" font-size="13" fill="#fed7aa">页面确认才记成功</text>
+    </g>
+
+    <g transform="translate(650,125)">
+      <rect width="240" height="300" rx="18" fill="#111827" stroke="#334155"/>
+      <text x="120" y="40" text-anchor="middle" font-size="19" font-weight="700" fill="#38bdf8">② 群聊保活</text>
+      <text x="24" y="82" font-size="14" fill="#cbd5e1">· 群列表按账号扫描</text>
+      <text x="24" y="118" font-size="14" fill="#cbd5e1">· 状态分桶 group-ping.json</text>
+      <text x="24" y="154" font-size="14" fill="#cbd5e1">· 独立周期与时段</text>
+      <text x="24" y="190" font-size="14" fill="#cbd5e1">· 失败重试冷却 30 分钟</text>
+      <text x="24" y="226" font-size="14" fill="#cbd5e1">· 新旧 DOM 双布局兼容</text>
+      <rect x="24" y="252" width="192" height="30" rx="10" fill="#0c4a6e" opacity="0.55"/>
+      <text x="120" y="272" text-anchor="middle" font-size="13" fill="#bae6fd">空列表 = 显式清空</text>
+    </g>
+
+    <g transform="translate(940,125)">
+      <rect width="220" height="300" rx="18" fill="#111827" stroke="#334155"/>
+      <text x="110" y="40" text-anchor="middle" font-size="19" font-weight="700" fill="#34d399">③ AI 智能回复</text>
+      <text x="18" y="82" font-size="14" fill="#cbd5e1">· 只读未读会话</text>
+      <text x="18" y="118" font-size="14" fill="#cbd5e1">· LLM 生成短回复</text>
+      <text x="18" y="154" font-size="14" fill="#cbd5e1">· 静默时段 &lt; 23:00-08:00</text>
+      <text x="18" y="190" font-size="14" fill="#cbd5e1">· 单会话每日上限</text>
+      <text x="18" y="226" font-size="14" fill="#cbd5e1">· 敏感词拦截</text>
+      <rect x="18" y="252" width="184" height="30" rx="10" fill="#064e3b" opacity="0.55"/>
+      <text x="110" y="272" text-anchor="middle" font-size="13" fill="#a7f3d0">默认关闭，需显式开启</text>
+    </g>
+  </g>
+
+  <g stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#ar)">
+    <path d="M260 160 C320 160, 320 260, 360 260"/>
+    <path d="M260 270 L360 270"/>
+    <path d="M260 380 C320 380, 320 320, 360 320"/>
+    <path d="M600 275 L650 275"/>
+    <path d="M890 275 L940 275"/>
+  </g>
+  <text x="600" y="470" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="15" fill="#94a3b8">统一发送层：独立浏览器档案 · 账号锁 · 强确认 · 失败冷却 · 随机节奏</text>
+</svg>

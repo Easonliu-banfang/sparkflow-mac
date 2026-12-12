@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="620" viewBox="0 0 1200 620" role="img" aria-label="火花助手运行架构">
+  <defs>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient>
+    <linearGradient id="b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#06b6d4"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
+    <linearGradient id="c" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f97316"/><stop offset="1" stop-color="#ec4899"/></linearGradient>
+    <linearGradient id="d" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#14b8a6"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="620" rx="20" fill="#0b1020"/>
+  <text x="40" y="50" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="26" font-weight="700" fill="#e5e7eb">运行架构</text>
+  <text x="40" y="78" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="14" fill="#94a3b8">菜单栏壳只托管进程；真正的界面是本机网页控制台</text>
+
+  <g font-family="PingFang SC, Microsoft YaHei, sans-serif">
+    <g transform="translate(40,130)">
+      <rect width="260" height="120" rx="18" fill="url(#a)" opacity="0.92"/>
+      <text x="130" y="42" text-anchor="middle" font-size="21" font-weight="700" fill="#fff">火花助手.app</text>
+      <text x="130" y="72" text-anchor="middle" font-size="14" fill="#eef2ff">Swift / MenuBarExtra</text>
+      <text x="130" y="98" text-anchor="middle" font-size="13" fill="#eef2ff" opacity="0.85">无窗口 · 只托管与保活</text>
+    </g>
+
+    <g transform="translate(380,110)">
+      <rect width="240" height="70" rx="16" fill="url(#b)"/>
+      <text x="120" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#fff">网页控制台</text>
+      <text x="120" y="53" text-anchor="middle" font-size="13" fill="#ecfeff">127.0.0.1:8787</text>
+      <rect y="90" width="240" height="70" rx="16" fill="url(#b)"/>
+      <text x="120" y="120" text-anchor="middle" font-size="17" font-weight="700" fill="#fff">扫码登录服务</text>
+      <text x="120" y="143" text-anchor="middle" font-size="13" fill="#ecfeff">127.0.0.1:18090</text>
+    </g>
+
+    <g transform="translate(380,260)">
+      <rect width="240" height="90" rx="16" fill="url(#c)"/>
+      <text x="120" y="34" text-anchor="middle" font-size="17" font-weight="700" fill="#fff">launchd 调度器</text>
+      <text x="120" y="60" text-anchor="middle" font-size="13" fill="#fff4e6">每 300 秒唤醒</text>
+      <text x="120" y="80" text-anchor="middle" font-size="12" fill="#fff4e6" opacity="0.85">窗口 / 间隔 / 巡查判定</text>
+    </g>
+
+    <g transform="translate(720,130)">
+      <rect width="250" height="220" rx="18" fill="#111827" stroke="#334155" stroke-width="2"/>
+      <text x="125" y="36" text-anchor="middle" font-size="19" font-weight="700" fill="#e5e7eb">Python 核心</text>
+      <rect x="22" y="58" width="96" height="44" rx="12" fill="#1e293b"/>
+      <text x="70" y="85" text-anchor="middle" font-size="14" fill="#cbd5e1">core/tasks.py</text>
+      <rect x="132" y="58" width="96" height="44" rx="12" fill="#1e293b"/>
+      <text x="180" y="85" text-anchor="middle" font-size="14" fill="#cbd5e1">core/friends.py</text>
+      <rect x="22" y="116" width="96" height="44" rx="12" fill="#1e293b"/>
+      <text x="70" y="143" text-anchor="middle" font-size="14" fill="#cbd5e1">webui/app.py</text>
+      <rect x="132" y="116" width="96" height="44" rx="12" fill="#1e293b"/>
+      <text x="180" y="143" text-anchor="middle" font-size="14" fill="#cbd5e1">webui/ops.py</text>
+      <rect x="22" y="174" width="206" height="30" rx="10" fill="#0f766e" opacity="0.35"/>
+      <text x="125" y="194" text-anchor="middle" font-size="13" fill="#99f6e4">按账号配置 / 账号锁 / 强确认</text>
+    </g>
+
+    <g transform="translate(1010,150)">
+      <rect width="150" height="180" rx="18" fill="url(#d)"/>
+      <text x="75" y="38" text-anchor="middle" font-size="17" font-weight="700" fill="#fff">浏览器档案</text>
+      <text x="75" y="70" text-anchor="middle" font-size="13" fill="#ecfdf5">每账号独立</text>
+      <text x="75" y="98" text-anchor="middle" font-size="13" fill="#ecfdf5">持久化 cookies</text>
+      <text x="75" y="130" text-anchor="middle" font-size="13" fill="#ecfdf5">Playwright</text>
+      <text x="75" y="158" text-anchor="middle" font-size="12" fill="#ecfdf5" opacity="0.85">反自动化处理</text>
+    </g>
+  </g>
+
+  <g stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M300 190 C340 190, 340 145, 380 145"/>
+    <path d="M300 210 C340 210, 340 300, 380 300"/>
+    <path d="M620 145 C670 145, 670 190, 720 190"/>
+    <path d="M620 300 C670 300, 670 240, 720 240"/>
+    <path d="M970 220 C990 220, 995 220, 1010 220"/>
+  </g>
+  <text x="340" y="168" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">spawn</text>
+  <text x="340" y="282" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">trigger</text>
+  <text x="650" y="170" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">HTTP</text>
+  <text x="980" y="210" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#94a3b8">launch</text>
+
+  <g transform="translate(40,430)">
+    <rect width="1120" height="130" rx="18" fill="#111827" stroke="#334155"/>
+    <text x="30" y="38" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#e5e7eb">三条业务通道</text>
+    <g font-family="PingFang SC, Microsoft YaHei, sans-serif" font-size="15" fill="#cbd5e1">
+      <rect x="30" y="60" width="330" height="48" rx="12" fill="#1e293b"/>
+      <text x="195" y="90" text-anchor="middle">① 好友续火花：随机节奏 · 消息变体 · 强确认</text>
+      <rect x="395" y="60" width="330" height="48" rx="12" fill="#1e293b"/>
+      <text x="560" y="90" text-anchor="middle">② 群聊保活：按账号分桶 · 独立周期 · 冷却</text>
+      <rect x="760" y="60" width="330" height="48" rx="12" fill="#1e293b"/>
+      <text x="925" y="90" text-anchor="middle">③ AI 回复：静默时段 · 次数上限 · 关键词拦截</text>
+    </g>
+  </g>
+</svg>
