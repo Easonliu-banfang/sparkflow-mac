@@ -142,6 +142,11 @@ def anti_detection_args():
     args = ["--disable-blink-features=AutomationControlled", f"--user-agent={_DESKTOP_UA}"]
     if sys.platform.startswith("linux"):
         args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+    else:
+        # Playwright 默认会给 Chromium 补 --no-sandbox；这在本机开真沙箱会失败
+        # （sandbox initialization failed），只能留着它，再用 --test-type 把
+        # 「不受支持的命令行标记」那条黄条压掉。
+        args.append("--test-type")
     return args
 
 
@@ -162,6 +167,10 @@ def _browser_args():
     ]
     if sys.platform.startswith("linux"):
         args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+    else:
+        # Playwright 会自己补 --no-sandbox（本机开真沙箱会失败），
+        # 这条黄条靠 --test-type 才能压掉。
+        args.append("--test-type")
     return args
 
 
@@ -367,6 +376,13 @@ CONVERSATION_ROW_SELECTORS = (
     '#sub-app [class*="conversationConversationItemwrapper"]',
     '#sub-app li[role="listitem"]:has([class*="item-header-name-"])',
     '#sub-app li.semi-list-item:has([class*="item-header-name-"])',
+    # 新版把 role="listitem" / semi-list-item 都去掉了，行就是普通 li；
+    # 只要能找到「昵称节点」就当它是会话行，避免整列表匹配不上。
+    '#sub-app li:has([class*="item-header-name-"])',
+    '#sub-app [class*="semi-list-item"]:has([class*="item-header-name-"])',
+    # 真实属性是 role="list-item"（带连字符），不是 listitem
+    '#sub-app [role="list-item"]:has([class*="item-header-name-"])',
+    '#sub-app [role="list-item"]',
 )
 
 # 真正能滚的列表容器；旧版用虚拟网格，新版是普通 div。

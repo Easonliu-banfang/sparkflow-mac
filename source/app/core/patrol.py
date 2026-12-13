@@ -24,6 +24,7 @@ Account fields written here:
 """
 import asyncio
 import json
+from pathlib import Path
 import logging
 import os
 from datetime import datetime, timezone
@@ -41,6 +42,7 @@ from core.browser import (
     normalize_persistent_profile_config,
     release_browser_account_lock,
 )
+from core import friends as friends_module
 from core.friends import (
     CATEGORY_EMPTY_RESULT,
     CATEGORY_INCOMPLETE_SCAN,
@@ -250,6 +252,47 @@ async def _detect_login_prompt(page):
     return await _page_has_login_required_prompt(page)
 
 
+PROGRESS_PATH = None
+
+
+def _progress_path():
+    global PROGRESS_PATH
+    if PROGRESS_PATH is None:
+        PROGRESS_PATH = Path(__file__).resolve().parents[2] / "state" / "patrol-progress.json"
+    return PROGRESS_PATH
+
+
+def write_progress(payload):
+    """把「现在测到哪一步」写到磁盘，前端轮询这个文件就能显示实时进度。"""
+    path = _progress_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+_CURRENT = {"index": 0, "total": 0}
+
+
+def progress_stage(account, stage, detail, index=0, total=0):
+    if index:
+        _CURRENT["index"] = index
+    if total:
+        _CURRENT["total"] = total
+    write_progress(
+        {
+            "running": True,
+            "account": account,
+            "stage": stage,
+            "detail": detail,
+            "index": _CURRENT["index"],
+            "total": _CURRENT["total"],
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    )
+
+
 async def _open_session(user, network_mode, profile_config):
     """Own browser startup until handles can be handed to the inspection.
 
@@ -336,7 +379,9 @@ async def _close_session(playwright, browser, context, page=None):
 async def _inspect_once(user, network_mode, profile_config):
     """Read the login state and the full friend list on one network route."""
     account_name = _account_name(user)
+    progress_stage(account_name, "browser", f"正在启动 {account_name} 的浏览器档案")
     playwright, browser, context = await _open_session(user, network_mode, profile_config)
+    progress_stage(account_name, "page", "浏览器就绪，正在打开抖音私信页")
     page = None
     uid_collector = None
     login_watch = None
@@ -379,6 +424,45 @@ async def _inspect_once(user, network_mode, profile_config):
         except Exception as exc:  # noqa: BLE001 - 头像不影响巡查结论
             logger.debug("Patrol avatar capture failed for %s: %s", account_name, exc)
         try:
+            # 顺手记下这个账号的界面版本 + 有没有表情面板（旧版界面没有）
+            try:
+                ui_version = await friends_module.chat_ui_version(page)
+                if ui_version and user.get("chat_ui_version") != ui_version:
+                    def _set_ui(accounts):
+                        for row in accounts:
+                            if str(row.get("unique_id") or "") == str(user.get("unique_id") or ""):
+                                row["chat_ui_version"] = ui_version
+                        return None, True
+                    update_user_data(_set_ui, force_reload=True)
+                    user["chat_ui_version"] = ui_version
+                    logger.info("Patrol UI version for %s: %s", account_name, ui_version)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Patrol UI version probe failed for %s: %s", account_name, exc)
+            try:
+                # 表情面板只在打开会话后才出现，巡查停在列表页数 DOM 会把新版误判成 False。
+                # 以界面版本为准：新版有面板，旧版确定没有。
+                dom_has_emoji = await friends_module.chat_emoji_available(page)
+                current_version = user.get("chat_ui_version") or ui_version
+                if dom_has_emoji:
+                    emoji_ok = True
+                elif current_version == "new":
+                    emoji_ok = True
+                elif current_version == "old":
+                    emoji_ok = False
+                else:
+                    emoji_ok = None
+                if emoji_ok is not None and user.get("chat_emoji_supported") is not emoji_ok:
+                    def _set_flag(accounts):
+                        for row in accounts:
+                            if str(row.get("unique_id") or "") == str(user.get("unique_id") or ""):
+                                row["chat_emoji_supported"] = emoji_ok
+                        return None, True
+                    update_user_data(_set_flag, force_reload=True)
+                    user["chat_emoji_supported"] = emoji_ok
+                    logger.info("Patrol emoji capability for %s: %s", account_name, emoji_ok)
+            except Exception as exc:  # noqa: BLE001 - 能力探测失败不影响巡查
+                logger.debug("Patrol emoji probe failed for %s: %s", account_name, exc)
+            progress_stage(account_name, "friends", "正在读取好友列表并核对目标")
             friends = await collect_friend_names(page)
         except FriendRefreshError as exc:
             if exc.category == CATEGORY_LOGIN_REQUIRED:
@@ -581,6 +665,13 @@ def _persist_patrol(user, record, login_failure=None):
                     "checkedAt": checked_at,
                     "source": HEALTH_SOURCE,
                 }
+            # 登录确认成功后，把「好友列表不可用 / 页面崩溃」这类连带失败也清掉。
+            # 否则账号明明已经能正常读好友，却还背着一条 60 分钟的暂停，
+            # 表现就是「登录了却一直不发」。
+            try:
+                account_identity.clear_login_health(matched)
+            except Exception:  # noqa: BLE001 - 清理失败不影响巡查结论
+                pass
         return dict(matched), True
 
     return update_user_data(mutate, force_reload=True)
@@ -723,14 +814,14 @@ async def patrol_account(user, *, now=None, trigger="scheduled", lock_wait=None,
     return dict(record, accountRef=str(user.get("account_ref") or ""), account=account_name)
 
 
-def select_accounts(accounts, account_refs=None):
+def select_accounts(accounts, account_refs=None, include_disabled=False):
     """Enabled accounts, optionally narrowed to account refs (or unique ids)."""
     wanted = None
     if account_refs is not None:
         wanted = {str(ref).strip() for ref in account_refs if str(ref or "").strip()}
     selected = []
     for account in accounts or []:
-        if not account.get("enabled", True):
+        if not include_disabled and not account.get("enabled", True):
             continue
         if wanted is not None and not (
             str(account.get("account_ref") or "") in wanted
@@ -746,11 +837,29 @@ async def run_patrol(account_refs=None, *, now=None, trigger="scheduled", lock_w
     from core.tasks import _schedule_timezone
 
     config = get_config(force_reload=True) or {}
-    accounts = select_accounts(get_userData(force_reload=True), account_refs)
+    # 停用的账号也一起检测：否则「已停用」那一行的登录状态永远是旧的，
+    # 用户看到的「未登录」可能是好几天前的结论。
+    accounts = select_accounts(
+        get_userData(force_reload=True), account_refs, include_disabled=True
+    )
     logger.info("Account patrol started trigger=%s accounts=%s", trigger, len(accounts))
     profile_config = normalize_persistent_profile_config(config)
     results = []
-    for user in accounts:
+    total = len(accounts)
+    write_progress(
+        {
+            "running": True,
+            "account": "",
+            "stage": "start",
+            "detail": f"开始登录检测，共 {total} 个账号",
+            "index": 0,
+            "total": total,
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    )
+    for position, user in enumerate(accounts, start=1):
+        name = _account_name(user)
+        progress_stage(name, "lock", f"正在准备 {name} 的浏览器环境", position, total)
         try:
             results.append(
                 await patrol_account(
@@ -761,6 +870,7 @@ async def run_patrol(account_refs=None, *, now=None, trigger="scheduled", lock_w
                     profile_config=profile_config,
                 )
             )
+            progress_stage(name, "done", f"{name} 检测完成", position, total)
         except Exception:  # noqa: BLE001 - one account never stops the others
             logger.error("Patrol crashed for %s", _account_name(user), exc_info=True)
     notified = None
@@ -782,6 +892,18 @@ async def run_patrol(account_refs=None, *, now=None, trigger="scheduled", lock_w
         "Account patrol finished accounts=%s conclusions=%s",
         len(results),
         {item["account"]: item["conclusion"] for item in results},
+    )
+    write_progress(
+        {
+            "running": False,
+            "account": "",
+            "stage": "finished",
+            "detail": f"检测完成：{len(results)} 个账号",
+            "index": len(results),
+            "total": len(accounts),
+            "conclusions": {item["account"]: item["conclusion"] for item in results},
+            "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
     )
     return {"accounts": results, "notified": notified}
 

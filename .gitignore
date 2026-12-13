@@ -21,3 +21,6 @@ native/.build/
 # 虚拟环境与浏览器
 venv/
 ms-playwright/
+
+# Release 产物（DMG 走 GitHub Releases，不提交进仓库）
+release/

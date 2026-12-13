@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -265,6 +265,86 @@ def mark_patrol(moment):
         pass
 
 
+def _local_date_of(raw):
+    """ISO 时间 → 本地日期字符串；解析不了返回空。"""
+    try:
+        moment = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return ""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone()
+    return moment.strftime("%Y-%m-%d")
+
+
+def needs_task_run(config, moment):
+    """这一轮到底有没有活要干。
+
+    按新调度：只有「到点该发」或「失败后已过重试间隔」才需要启动任务。
+    其余时间（比如全天都发完了、或者离 sendAt 还有几小时）直接返回，不再每
+    5 分钟起一次进程、更不会去连浏览器做登录预检。
+    """
+    users = load_json(USERS, []) or []
+    settings = dict((config or {}).get("accountSettings") or {})
+    today = moment.strftime("%Y-%m-%d")
+    for account in users:
+        if not account.get("enabled", True):
+            continue
+        ref = str(account.get("account_ref") or "")
+        cfg = dict(settings.get(ref) or {})
+        if cfg.get("streakEnabled") is False:
+            continue
+        raw_at = str(cfg.get("sendAt") or "").strip()
+        if not raw_at:
+            continue
+        try:
+            hour, minute = [int(part) for part in raw_at.split(":")[:2]]
+        except (ValueError, IndexError):
+            continue
+        started_today = moment.hour * 60 + moment.minute >= hour * 60 + minute
+
+        history = dict(account.get("message_history") or {})
+        unsent = []
+        for target in account.get("targets") or []:
+            refs = dict(account.get("target_refs") or {})
+            entry = dict(history.get(target) or history.get(refs.get(target) or "") or {})
+            if _local_date_of(entry.get("sentAt")) != today:
+                unsent.append(target)
+        if started_today and unsent:
+            return True
+
+        # 账号级失败（好友列表读不出来之类）也会让账号暂停，
+        # 这类只写 account_failure，不进 failure_queue，必须单独判断，
+        # 否则调度会以为"没活"，账号永远等不到重试。
+        gap = int(cfg.get("retryAfterMinutes") or 0)
+        account_failure = dict(account.get("account_failure") or {})
+        if gap > 0 and account_failure:
+            raw = str(account_failure.get("lastAttemptAt") or "")
+            try:
+                when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=moment.tzinfo)
+                if _local_date_of(raw) == today and moment >= when.astimezone(moment.tzinfo) + timedelta(minutes=gap):
+                    return True
+            except (ValueError, TypeError):
+                pass
+
+        # 失败后按每个账号自己的重试间隔判断
+        if gap > 0:
+            for entry in (account.get("failure_queue") or {}).values():
+                raw = str((entry or {}).get("lastAttemptAt") or "")
+                try:
+                    when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                except (ValueError, TypeError):
+                    continue
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=moment.tzinfo)
+                if _local_date_of(raw) != today:
+                    continue
+                if moment >= when.astimezone(moment.tzinfo) + timedelta(minutes=gap):
+                    return True
+    return False
+
+
 def maybe_patrol(moment, config):
     """每天一次、自动的登录态巡检。
 
@@ -434,6 +514,10 @@ def main():
     # 全局发送窗口已取消（改成每个账号自己的「发送时间」）。
     # 这里不再做统一拦截：到没到点由 tasks.py 按账号的 sendAt 判断，
     # 调度只负责「每 5 分钟来敲一次门」。
+
+    if not needs_task_run(config, moment):
+        log("skip: 没到发送时间、也没有待重试的目标，本轮不做任何登录检测")
+        return 0
 
     accounts, blocked = runnable_accounts()
     if blocked:

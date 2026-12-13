@@ -330,6 +330,22 @@ async def _first_visible_locator(page, selectors):
     return "", None
 
 
+async def _first_locator_with_rows(page, selectors):
+    """退一步的判定：只要选择器能匹配到元素就认，不要求"可见"。
+
+    旧版界面的虚拟列表会在滚动/重渲染时把元素标记为 detached，
+    ``is_visible`` 抛错后整轮判定就失败，明明有 34 行也报"没准备好"。
+    """
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            if await locator.count() > 0:
+                return selector, locator
+        except Exception:
+            continue
+    return "", None
+
+
 async def _wait_for_friend_rows_or_empty(page, timeout_seconds=FRIEND_LIST_READY_TIMEOUT_SECONDS):
     started_at = asyncio.get_running_loop().time()
     while asyncio.get_running_loop().time() - started_at < timeout_seconds:
@@ -343,6 +359,11 @@ async def _wait_for_friend_rows_or_empty(page, timeout_seconds=FRIEND_LIST_READY
         if int(summary.get("nameSpanCount") or 0) > 0:
             selector, locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
             if locator:
+                return selector, locator
+            # 有昵称节点但可见性判定失败（detached / 重渲染）：按"有行"处理
+            selector, locator = await _first_locator_with_rows(page, FRIEND_ROW_SELECTORS)
+            if locator:
+                logger.info("Friend rows found without visibility check via %s", selector)
                 return selector, locator
 
         loading_selector, _ = await _first_visible_locator(page, LOADING_SELECTORS)
@@ -442,6 +463,50 @@ async def _read_friend_avatar(element):
         return ""
 
 
+async def chat_ui_version(page) -> str:
+    """判断当前是「新版」还是「旧版」私信界面。
+
+    新版：会话行带 conversationConversationItemwrapper，表情面板是 componentsemoji*
+    旧版：会话行是 semi-list-item / role="list-item"，输入区是 semi-button 那套
+    返回 "new" / "old" / ""（判断不出来）
+    """
+    try:
+        return str(
+            await page.evaluate(
+                """() => {
+                  const newUI = document.querySelectorAll(
+                    '[class*="conversationConversationItemwrapper"], .componentsemojiemojiPanel'
+                  ).length;
+                  if (newUI > 0) return "new";
+                  const oldUI = document.querySelectorAll(
+                    '#sub-app [role="list-item"], #sub-app .semi-list-item'
+                  ).length;
+                  if (oldUI > 0) return "old";
+                  return "";
+                }"""
+            )
+            or ""
+        )
+    except Exception:
+        return ""
+
+
+async def chat_emoji_available(page) -> bool:
+    """当前界面有没有表情面板。
+
+    新版有 ``.componentsemojiemojiPanel`` 和一堆 ``[class*="emoji"]``；
+    旧版（semi-* 那套）实测一个都没有。返回 False 时调用方应禁用表情，
+    否则会在点击阶段报「emoji not found」。
+    """
+    try:
+        count = await page.evaluate(
+            """() => document.querySelectorAll('[class*="emoji" i], .componentsemojiemojiPanel').length"""
+        )
+        return int(count or 0) > 0
+    except Exception:
+        return False
+
+
 async def collect_friend_names(page, on_progress=None):
     await _wait_for_chat_or_login(page)
     await _click_friends_tab(page)
@@ -462,6 +527,9 @@ async def collect_friend_names(page, on_progress=None):
 
     while True:
         _, target_locator = await _first_visible_locator(page, FRIEND_ROW_SELECTORS)
+        if not target_locator:
+            # 旧版界面里 is_visible 会因 detached 失败，这里退回"有行即可"
+            _, target_locator = await _first_locator_with_rows(page, FRIEND_ROW_SELECTORS)
         if not target_locator:
             if found_names:
                 return result(found_names, reason="读取过程中好友行消失")

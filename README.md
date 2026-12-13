@@ -17,6 +17,12 @@
 
 这是一个跑在 macOS 本机上的抖音自动化助手：菜单栏壳只负责托管进程，真正的操作界面是 `http://127.0.0.1:8787` 的网页控制台。
 
+## 下载安装
+
+- 最新 DMG 安装包：[GitHub Releases](https://github.com/Easonliu-banfang/sparkflow-mac/releases/latest)
+- 仓库内也保留 `installer/火花助手.app.zip` 作为备用。
+- 本次改动明细见 [CHANGELOG.md](CHANGELOG.md)。
+
 ---
 
 ## 为什么做这个分支
@@ -90,6 +96,7 @@
 ```text
 .
 ├── ATTRIBUTION.md              原作者、许可证与本分支改动声明
+├── CHANGELOG.md                历次改动明细
 ├── LICENSE                     PolyForm Noncommercial License 1.0.0
 ├── NOTICE                      上游贡献者声明
 ├── README.md

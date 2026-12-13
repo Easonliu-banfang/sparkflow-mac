@@ -2045,7 +2045,35 @@ window.addEventListener("DOMContentLoaded", () => {
           show(data.error || `打不开浏览器（${response.status}）`, "warning");
           return;
         }
-        show(data.message || "浏览器已打开", "");
+        show(data.message || "正在启动浏览器…", "");
+        // 启动是异步的：轮询状态，把「被占用 / 启动失败」这类结果告诉用户，
+        // 否则点完只看到一句「正在启动」，失败时永远没有下文。
+        const statusUrl = button.dataset.browserStatusUrl || "";
+        if (statusUrl) {
+          const deadline = Date.now() + 30000;
+          const poll = async () => {
+            if (Date.now() > deadline) {
+              show("浏览器 30 秒内没有打开，可能正被后台任务占用。稍后重试，或在「执行进度」看任务是否在跑。", "warning");
+              return;
+            }
+            try {
+              const res = await fetch(statusUrl, { credentials: "same-origin" });
+              const st = await res.json().catch(() => ({}));
+              if (st.open) {
+                show("浏览器已打开，可以扫码或操作了", "");
+                return;
+              }
+              if (st.state === "busy" || st.state === "error") {
+                show(st.reason || "这个账号的浏览器正被其他任务占用，请稍后重试", "warning");
+                return;
+              }
+            } catch (e) {
+              /* 网络抖动继续重试 */
+            }
+            setTimeout(poll, 1200);
+          };
+          setTimeout(poll, 1200);
+        }
       } catch (error) {
         show(`打不开浏览器：${error.message}`, "warning");
       } finally {
@@ -2553,4 +2581,98 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   sync();
   });
+})();
+
+/* 登录检测进度：只在检测进行时出现，逐账号、逐阶段实时更新；
+   检测结束后自动刷新页面，让上面的「已登录 / 未登录」立刻变成最新状态。 */
+(() => {
+  const card = document.querySelector("[data-patrol-progress]");
+  if (!card) return;
+  const title = card.querySelector("[data-patrol-title]");
+  const detail = card.querySelector("[data-patrol-detail]");
+  const count = card.querySelector("[data-patrol-count]");
+  const bar = card.querySelector("[data-patrol-bar]");
+  const steps = card.querySelector("[data-patrol-steps]");
+  const orbit = card.querySelector("[data-patrol-orbit]");
+
+  const STAGE_LABEL = {
+    start: "准备开始",
+    lock: "准备浏览器环境",
+    browser: "启动浏览器档案",
+    page: "打开抖音私信页",
+    friends: "读取好友列表",
+    done: "核对完成",
+    finished: "全部完成",
+  };
+  const STAGE_WEIGHT = { start: 0.05, lock: 0.2, browser: 0.45, page: 0.65, friends: 0.85, done: 0.98, finished: 1 };
+
+  let wasRunning = false;
+  let finishedAt = 0;
+  let lastKey = "";
+
+  const pushStep = (data) => {
+    const key = `${data.account}|${data.stage}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    const row = document.createElement("li");
+    row.className = "patrol-step is-new";
+    row.innerHTML = `<span class="patrol-dot"></span>
+      <span class="patrol-step-name">${data.account || "全部账号"}</span>
+      <span class="patrol-step-stage">${STAGE_LABEL[data.stage] || data.stage}</span>`;
+    steps.appendChild(row);
+    while (steps.children.length > 4) steps.removeChild(steps.firstElementChild);
+  };
+
+  const render = (d) => {
+    // 进程被杀时进度文件会停在 running=true，超过 5 分钟就当它已经结束
+    if (d.running && d.at) {
+      const age = (Date.now() - new Date(d.at).getTime()) / 1000;
+      if (age > 300) d = { ...d, running: false, detail: "检测已中断" };
+    }
+    if (d.running) {
+      wasRunning = true;
+      card.hidden = false;
+      document.body.classList.add("patrol-running");
+      orbit.classList.add("is-spinning");
+      card.classList.remove("is-done");
+      title.textContent = d.account ? `正在检测 ${d.account}` : "正在检测登录状态";
+      detail.textContent = d.detail || "";
+      count.textContent = d.total ? `${d.index || 1}/${d.total}` : "";
+      const ratio = Math.min(
+        1,
+        ((Math.max(1, d.index || 1) - 1) + (STAGE_WEIGHT[d.stage] || 0.1)) / Math.max(1, d.total || 1)
+      );
+      bar.style.width = `${Math.round(ratio * 100)}%`;
+      pushStep(d);
+      return;
+    }
+    if (wasRunning) {
+      // 刚跑完：停留一下展示结果，然后自动刷新页面
+      wasRunning = false;
+      finishedAt = Date.now();
+      card.classList.add("is-done");
+      document.body.classList.remove("patrol-running");
+      orbit.classList.remove("is-spinning");
+      title.textContent = "登录检测完成";
+      detail.textContent = "正在刷新账号状态…";
+      bar.style.width = "100%";
+      count.textContent = "";
+      setTimeout(() => window.location.reload(), 1200);
+    }
+  };
+
+  const load = async () => {
+    try {
+      const res = await fetch("/api/patrol/progress", { credentials: "same-origin" });
+      if (!res.ok) return;
+      render(await res.json());
+    } catch (error) {
+      /* 忽略瞬时错误 */
+    }
+  };
+
+  load();
+  setInterval(() => {
+    if (!document.hidden) load();
+  }, 1000);
 })();

@@ -157,9 +157,13 @@
                 <button type="button" class="variant-add" data-add-text>
                   <i data-lucide="type"></i><span>加文字</span>
                 </button>
+                {% if block.chat_emoji_supported is not sameas false %}
                 <button type="button" class="variant-add is-emoji" data-add-emoji aria-expanded="false">
                   <i data-lucide="smile-plus"></i><span>加表情</span>
                 </button>
+                {% else %}
+                <span class="variant-add-hint" title="这个账号的抖音是旧版界面，没有表情面板">表情不可用</span>
+                {% endif %}
                 <span class="variant-count" data-variant-count></span>
               </div>
               <div class="variant-tray" data-variant-tray hidden>
@@ -325,9 +329,13 @@
                 <button type="button" class="variant-add" data-add-text>
                   <i data-lucide="type"></i><span>加文字</span>
                 </button>
+                {% if block.chat_emoji_supported is not sameas false %}
                 <button type="button" class="variant-add is-emoji" data-add-emoji aria-expanded="false">
                   <i data-lucide="smile-plus"></i><span>加表情</span>
                 </button>
+                {% else %}
+                <span class="variant-add-hint" title="这个账号的抖音是旧版界面，没有表情面板">表情不可用</span>
+                {% endif %}
                 <span class="variant-count" data-variant-count></span>
               </div>
               <div class="variant-tray" data-variant-tray hidden>

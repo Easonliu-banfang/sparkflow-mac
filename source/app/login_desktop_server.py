@@ -471,6 +471,9 @@ class LoginDesktopManager:
                         "--renderer-process-limit=2",
                     ]
                 )
+            if not sys.platform.startswith("linux"):
+                # 压掉 --no-sandbox 带来的「不受支持的命令行标记」黄条
+                launch_args.append("--test-type")
             launch_args.extend(shared_args)
             launch_options = {
                 "headless": False,

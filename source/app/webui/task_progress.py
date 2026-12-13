@@ -64,6 +64,12 @@ _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # 结果列只保留两档：成功 / 失败。重试次数、失败分类这些细节放在「原因」列，
 # 不占结果列的宽度。
 STATUS_META = {
+    # 运行级状态：这些记录没有具体目标，但也不能把英文原样丢给用户
+    "completed": ("完成", "ok"),
+    "failed": ("异常结束", "bad"),
+    "skipped_task_in_progress": ("跳过：已有任务在运行", "muted"),
+    "skipped_no_enabled_accounts": ("跳过：无启用账号", "muted"),
+    "skipped_no_runnable_accounts": ("跳过：无可用账号", "muted"),
     "streak_verified": ("成功", "ok"),
     "send_confirmed": ("成功", "ok"),
     "sent_unverified": ("成功", "ok"),
@@ -656,10 +662,14 @@ def _friend_runs(base: Path, limit=8, labels=None, messages=None):
             # 没发成功就不该显示内容：失败/未发/跳过时那一列必须是空的
             if tone != "ok":
                 content = ""
+            display_name_raw = str(record.get("displayName") or record.get("targetRef") or "").strip()
+            if not display_name_raw:
+                # 运行级记录（整轮结果）：标签说明是整轮，别写成"未命名目标"
+                display_name_raw = "（整轮）"
             rows.append(
                 {
                     "account": labels.get(ref, "—" if not ref else ref),
-                    "name": str(record.get("displayName") or record.get("targetRef") or "未命名目标"),
+                    "name": display_name_raw,
                     "label": label,
                     "tone": tone,
                     "evidence": evidence,

@@ -61,6 +61,7 @@
           type="button"
           data-open-browser
           data-browser-url="/accounts/{{ account.unique_id }}/browser"
+          data-browser-status-url="/accounts/{{ account.unique_id }}/browser/status"
           data-csrf-token="{{ csrf_token }}"
         >
           <i data-lucide="monitor"></i>
@@ -120,4 +121,18 @@
   还没有账号。<a href="/login-workspace">去登录页扫码添加</a>第一个抖音账号。
 </div>
 {% endif %}
+
+<section class="patrol-progress" data-patrol-progress hidden aria-live="polite">
+  <div class="patrol-progress-head">
+    <span class="patrol-orbit" data-patrol-orbit><i></i></span>
+    <div class="patrol-progress-text">
+      <strong data-patrol-title>正在检测登录状态</strong>
+      <small data-patrol-detail>正在准备浏览器…</small>
+    </div>
+    <span class="patrol-progress-count" data-patrol-count></span>
+  </div>
+  <div class="patrol-progress-bar"><span data-patrol-bar></span></div>
+  <ol class="patrol-steps" data-patrol-steps></ol>
+</section>
+
 {% endblock %}

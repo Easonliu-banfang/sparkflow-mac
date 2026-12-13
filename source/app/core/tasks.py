@@ -487,18 +487,46 @@ async def locate_chat_input(page, *, per_selector_timeout_ms=3500):
     selectors = [
         "css=div[class*='chat-input'][contenteditable='true']",
         "css=div[class*='chat-input'] div[contenteditable='true']",
+        "css=div[class*='chat-input'] [contenteditable='true']",
+        "css=textarea[class*='chat-input']",
         "xpath=//div[@contenteditable='true' and @role='textbox']",
         "xpath=(//div[@contenteditable='true'])[last()]",
+        # 旧版界面偶尔把输入区整个换掉，最后兜一层通用的可编辑元素
+        "css=[contenteditable='true'][role='textbox']",
+        "xpath=(//*[@contenteditable='true'])[last()]",
     ]
 
     last_error = None
-    for index, selector in enumerate(selectors):
-        locator = page.locator(selector).first
-        # The generic fallback is the last resort: give it a bit more room.
-        timeout = per_selector_timeout_ms * 3 if index == len(selectors) - 1 else per_selector_timeout_ms
+    deadline = asyncio.get_running_loop().time() + 25
+    while True:
+        for index, selector in enumerate(selectors):
+            locator = page.locator(selector).first
+            timeout = per_selector_timeout_ms * 3 if index == len(selectors) - 1 else per_selector_timeout_ms
+            try:
+                await locator.wait_for(state="visible", timeout=timeout)
+                await locator.click(timeout=5000)
+                return locator, selector
+            except Exception as exc:
+                last_error = exc
+        if asyncio.get_running_loop().time() > deadline:
+            break
+        # 旧版界面点开会话后，输入区要等好几个请求返回才渲染出来；
+        # 每轮固定 10 秒就放弃太早了，这里放宽到 25 秒并持续重试。
+        await asyncio.sleep(1)
+
+    # 旧版界面：输入区渲染出来了，但高度/可见性判定经常判它"不可见"，
+    # 于是 wait_for(visible) 永远超时。这里改成 attached + 真实鼠标点击 + 聚焦。
+    for selector in ("div[class*='chat-input'][contenteditable='true']", "[contenteditable='true']"):
         try:
-            await locator.wait_for(state="visible", timeout=timeout)
-            await locator.click(timeout=5000)
+            locator = page.locator(selector).last
+            if await locator.count() == 0:
+                continue
+            await locator.wait_for(state="attached", timeout=5000)
+            box = await locator.bounding_box()
+            if box and box["width"] > 0:
+                await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + max(box["height"], 12) / 2)
+            await locator.evaluate("(el) => { el.focus(); }")
+            logger.info("Chat input located via attached+focus fallback (%s)", selector)
             return locator, selector
         except Exception as exc:
             last_error = exc
@@ -550,6 +578,34 @@ async def clear_chat_input(chat_input):
     except Exception:
         pass
     return not _normalize_message_text(await read_chat_input_text(chat_input))
+
+
+async def click_send_button(page):
+    """点「发送」按钮（旧版界面是 semi-button，新版也常有同名按钮）。
+
+    Enter 在新旧两版通常都能发；这一层是兜底：万一某个版本吞了 Enter，
+    还能靠按钮把消息发出去，而不是记一次「没发出去」。
+    """
+    selectors = (
+        'css=button[class*="chat-bt"]:has-text("发送")',
+        'css=button:has-text("发送")',
+        'xpath=//button[.//span[normalize-space()="发送"]]',
+    )
+    for selector in selectors:
+        try:
+            locator = page.locator(selector).last
+            if await locator.count() == 0:
+                continue
+            if not await locator.is_visible():
+                continue
+            disabled = await locator.is_disabled()
+            if disabled:
+                continue
+            await locator.click(timeout=4000)
+            return selector
+        except Exception:
+            continue
+    return ""
 
 
 async def type_into_chat(
@@ -1816,6 +1872,7 @@ async def _locator_count_with_timeout(locator, account_name, stage, label, timeo
 
 
 async def _first_non_empty_locator(page, selectors):
+    fallback = ("", None)
     for selector in selectors:
         locator = page.locator(selector)
         count = await _locator_count_with_timeout(
@@ -1824,7 +1881,7 @@ async def _first_non_empty_locator(page, selectors):
             "first_non_empty_locator",
             selector,
         )
-        if count is None:
+        if not count:
             continue
         for index in range(min(count, 5)):
             item = locator.nth(index)
@@ -1833,7 +1890,11 @@ async def _first_non_empty_locator(page, selectors):
                     return selector, locator
             except Exception:
                 continue
-    return "", None
+        # 旧版界面的虚拟列表会把节点标成 detached，is_visible 直接抛错。
+        # 只要选择器确实匹配到了元素，就认它是"有行"，别让整轮发送因此失败。
+        if fallback[1] is None:
+            fallback = (selector, locator)
+    return fallback
 
 
 async def _selector_visible(page, selectors):
@@ -1951,6 +2012,74 @@ async def _reopen_friend_chat_page(page, account_name):
     await _dismiss_non_login_dialogs(page, account_name, "after_reopen_chat_page")
 
 
+async def _click_friend_row(page, element, target_name=""):
+    """点开一个好友会话。优先按昵称重新定位，避免用到已经 detached 的元素。
+
+    旧版界面（semi-* 那套）是虚拟列表，扫描时拿到的 element 往往已经失效；
+    直接点它会静默失败，后面就找不到输入框。按昵称重新查一次最稳。
+    """
+    clicked = False
+    if target_name:
+        for selector in (
+            f'#sub-app li.semi-list-item:has-text("{target_name}")',
+            f'#sub-app li:has-text("{target_name}")',
+            f'#sub-app [role="list-item"]:has-text("{target_name}")',
+        ):
+            try:
+                row = page.locator(selector).first
+                if await row.count() == 0:
+                    continue
+                await row.scroll_into_view_if_needed(timeout=2000)
+                await row.click(timeout=6000)
+                clicked = True
+                break
+            except Exception:
+                continue
+
+    if not clicked:
+        try:
+            await element.scroll_into_view_if_needed(timeout=2000)
+            await element.click(timeout=6000)
+            clicked = True
+        except Exception:
+            try:
+                box = await element.bounding_box()
+                if box:
+                    await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                    clicked = True
+            except Exception:
+                pass
+
+    if not clicked:
+        return False
+
+    # 确认会话真的打开了（输入框出现）
+    for _ in range(16):
+        try:
+            if await page.locator("div[class*='chat-input'][contenteditable='true']").count() > 0:
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    return False
+
+
+async def _first_locator_with_rows(page, selectors):
+    """不要求"可见"，只要选择器能匹配到元素就认。
+
+    旧版私信界面的虚拟列表会在渲染/滚动时把节点标记 detached，
+    ``is_visible`` 直接抛错，于是"明明有 30 多个好友"也会被判成好友列表不可用。
+    """
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            if await locator.count() > 0:
+                return selector, locator
+        except Exception:
+            continue
+    return "", None
+
+
 async def _wait_for_friend_list_ready(
     page,
     account_name,
@@ -1971,6 +2100,16 @@ async def _wait_for_friend_list_ready(
         selector, locator = await _first_non_empty_locator(page, target_selectors)
         if locator:
             logger.debug("Account %s friend list ready via selector %s", account_name, selector)
+            return selector, locator
+
+        # 旧版界面兜底：可见性判定失败但确实有行
+        selector, locator = await _first_locator_with_rows(page, target_selectors)
+        if locator:
+            logger.info(
+                "Account %s friend list ready via lenient match %s (visibility check skipped)",
+                account_name,
+                selector,
+            )
             return selector, locator
 
         is_login_required, login_detail = await _page_has_login_required_prompt(page)
@@ -2368,7 +2507,11 @@ async def scroll_and_select_user(
             if matched_target_name and normalized_target_name in remaining_targets:
                 if normalized_target_name != next_target_key:
                     continue
-                await element.click()
+                if not await _click_friend_row(page, element, target_name):
+                    logger.warning(
+                        "Account %s could not click friend row %s; skipping", account_name, target_name
+                    )
+                    continue
                 logger.info("Account %s selected target friend %s", account_name, target_name)
                 if matched_target_name != target_name:
                     logger.info(
@@ -2726,7 +2869,11 @@ def _account_paused_by_failure_today(user, now):
     if not last_attempt_at:
         return True
 
-    cooldown_seconds = _temporary_account_failure_cooldown_minutes() * 60
+    # 临时失败（好友列表没出来之类）的冷却时间，优先用账号设置里的重试间隔，
+    # 没设置才退回全局默认值。否则用户填了 5 分钟，实际却要等 60 分钟。
+    per_account_gap = _retry_gap_minutes(user)
+    cooldown_minutes = per_account_gap if per_account_gap > 0 else _temporary_account_failure_cooldown_minutes()
+    cooldown_seconds = cooldown_minutes * 60
     elapsed_seconds = (now - last_attempt_at).total_seconds()
     if elapsed_seconds < cooldown_seconds:
         remaining_seconds = int(cooldown_seconds - elapsed_seconds)
@@ -2911,6 +3058,22 @@ def _window_boundary(now, hour):
     )
 
 
+def _retry_ready(user, target_name, now):
+    """今天失败过的目标，现在能不能重试。
+
+    失败记录按 targetRef 存，按昵称直接查会查不到，所以统一走
+    ``streak_state.failure_entry``（它认得 ref）。
+    """
+    gap = _retry_gap_minutes(user)
+    if gap <= 0:
+        return True
+    entry = dict(streak_state.failure_entry(user, target_name, now.tzinfo) or {})
+    last = parse_sent_at(entry.get("lastAttemptAt"), now.tzinfo)
+    if last is None:
+        return True
+    return now >= last + timedelta(minutes=gap)
+
+
 def _select_due_targets(user, send_window, now):
     targets = list(user.get("targets") or [])
     if not send_window.get("enabled") or (
@@ -3024,7 +3187,12 @@ def _select_due_targets(user, send_window, now):
                 due_targets.append(target_name)
             continue
         if _target_failed_today(user, target_name, now):
-            queued_failures.append(target_name)
+            # 失败目标也要在到点后按「重试间隔」重新变成 due，
+            # 否则它们会永远躺在队列里，定时任务一轮都发不出去。
+            if not account_paused and _retry_ready(user, target_name, now):
+                due_targets.append(target_name)
+            else:
+                queued_failures.append(target_name)
             continue
         if account_paused:
             pending_targets.append((target_name, scheduled_at))
@@ -3053,7 +3221,9 @@ def _prepare_active_users_for_run(active_config, active_user_data):
         for user in active_user_data:
             # 这一轮没有到点的目标、也没有待重试的失败，就别开浏览器做预检了：
             # 预检每轮都跑等于每 5 分钟开一次 Chromium，一天上百次。
-            if preflight_window.get("enabled"):
+            # 只有定时任务才做"没到点就别开浏览器"的优化；
+            # 补发/兜底轮是显式要发，必须照常预检。
+            if preflight_window.get("enabled") and not _is_fallback_run():
                 _due, _sent, _pending, _queued = _select_due_targets(user, preflight_window, now)
                 if not _due and not _queued:
                     logger.info(
@@ -3894,7 +4064,15 @@ def _append_streak_run_report(
         )
         for target_name in account.get("targets") or []:
             state = streak_state.target_state(account, target_name, completed_at)
-            history_entry = dict(account.get("message_history") or {}).get(target_name) or {}
+            # message_history 的 key 是 targetRef（sec:...），不是昵称；
+            # 只按名字查会永远查不到，于是本轮所有目标都被判成"没碰过"而不写记录。
+            _history = dict(account.get("message_history") or {})
+            _refs = dict(account.get("target_refs") or {})
+            history_entry = dict(
+                _history.get(target_name)
+                or _history.get(_refs.get(target_name) or "")
+                or {}
+            )
             report_sent_at = parse_sent_at(history_entry.get("sentAt"), timezone.utc)
             if report_sent_at and not streak_state.same_calendar_day(report_sent_at, completed_at):
                 report_sent_at = None
@@ -4421,6 +4599,16 @@ async def _do_user_task_locked(
                         )
                         continue
                     emoji_name = emoji_token_name(message)
+                    # 旧版界面没有表情面板（实测 [class*="emoji"] 一个都没有）。
+                    # 这种情况直接跳过表情，别让它跑到点击阶段再报错。
+                    if emoji_name and user.get("chat_emoji_supported") is False:
+                        logger.warning(
+                            "Skipping emoji %r for %s/%s: this account's Douyin UI has no emoji panel",
+                            emoji_name,
+                            account_name,
+                            target_name,
+                        )
+                        emoji_name = None
                     if not emoji_name:
                         lines = message.split("\n")
                         typed_lines = []
@@ -4473,6 +4661,23 @@ async def _do_user_task_locked(
                             before_snapshot=last_own_message_before,
                             before_indicator=pre_send_indicator,
                         )
+                        if not sent_ok:
+                            # 兜底：某些版本吞 Enter，点「发送」按钮再确认一次
+                            clicked = await click_send_button(page)
+                            if clicked:
+                                logger.info(
+                                    "Enter did not confirm for %s/%s; clicked send button via %s",
+                                    account_name,
+                                    target_name,
+                                    clicked,
+                                )
+                                sent_ok, detail = await confirm_message_sent(
+                                    page,
+                                    chat_input,
+                                    message,
+                                    before_snapshot=last_own_message_before,
+                                    before_indicator=pre_send_indicator,
+                                )
                     im_summary = await im_observer_summary()
                     logger.info(
                         "IM send observer summary for %s/%s: request=%s response=%s events=%s error=%s",

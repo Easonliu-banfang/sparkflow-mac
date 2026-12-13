@@ -615,6 +615,8 @@ def account_send_blocks(accounts, state=None) -> list:
                 "enabled": bool(account.get("enabled", True)),
                 "streak_enabled": bool(account_cfg.streak_enabled(config, account)),
                 "avatar": avatar_proxy_url(account.get("account_avatar")),
+                # None = 还没探测过（老账号），保持显示；False = 旧版界面没有表情面板
+                "chat_emoji_supported": account.get("chat_emoji_supported"),
                 "friends_cache": list(account.get("friends_cache") or []),
                 "friends_updated_at": account.get("friends_cache_updated_at") or "",
                 "targets": list(account.get("targets") or []),
@@ -1184,6 +1186,60 @@ def next_run_label(snapshot, friend_pending, group_due):
     """新调度下的「下一轮」：按账号 sendAt，而不是旧的 20 分钟窗口。"""
     if friend_pending or group_due:
         now = datetime.now()
+        # 有失败目标在等重试时，「下一轮」应该是 上次失败 + 重试间隔，
+        # 而不是按 sendAt 推到明天。
+        try:
+            earliest = None
+            config = get_config(force_reload=False) or {}
+            for account in get_userData(force_reload=False) or []:
+                if not account.get("enabled", True):
+                    continue
+                gap = int(account_cfg.send_settings(config, account).get("retryAfterMinutes") or 0)
+                if gap <= 0:
+                    continue
+                for entry in (account.get("failure_queue") or {}).values():
+                    raw = str((entry or {}).get("lastAttemptAt") or "")
+                    if not raw:
+                        continue
+                    try:
+                        when = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+                    except ValueError:
+                        continue
+                    if when.date() != now.date():
+                        continue
+                    candidate = when + timedelta(minutes=gap)
+                    if earliest is None or candidate < earliest:
+                        earliest = candidate
+            if earliest is not None:
+                if earliest <= now:
+                    return "立即重试"
+                return earliest.strftime("%H:%M") + " 重试"
+            # 没有失败记录、但今天还有没发出去的目标：说明已经过点还没轮到，
+            # 下一轮调度（5 分钟一次）就会发，不该显示成明天。
+            enabled_refs = set()
+            for account in get_userData(force_reload=False) or []:
+                if not account.get("enabled", True):
+                    continue
+                if not account_cfg.streak_enabled(config, account):
+                    continue
+                send = account_cfg.send_settings(config, account)
+                raw_at = str(send.get("sendAt") or "").strip()
+                try:
+                    hour, minute = [int(part) for part in raw_at.split(":")[:2]]
+                except (ValueError, IndexError):
+                    continue
+                if now.hour * 60 + now.minute >= hour * 60 + minute:
+                    enabled_refs.add(str(account.get("account_ref") or ""))
+            if enabled_refs:
+                for row in (snapshot or {}).get("accounts") or []:
+                    if row.get("group_rows"):
+                        continue
+                    if str(row.get("account_ref") or "") not in enabled_refs:
+                        continue
+                    if int(row.get("total_targets") or 0) > len(row.get("confirmed_targets") or []):
+                        return "下一轮调度（5 分钟内）"
+        except Exception:  # noqa: BLE001 - 展示降级
+            pass
         best = None
         for account in get_userData(force_reload=False) or []:
             if not account.get("enabled", True):
@@ -2824,6 +2880,48 @@ def create_app():
             flash(request, str(exc), "error")
         return redirect("/settings#users")
 
+    def patrol_status_snapshot():
+        """登录检测的进度视图：每个账号最近一次巡查的时间、结论、当前登录判定。"""
+        rows = []
+        today = datetime.now().strftime("%Y-%m-%d")
+        checked_today = 0
+        for account in get_userData(force_reload=True) or []:
+            patrol = dict(account.get("patrol") or {})
+            checked_at = str(patrol.get("checkedAt") or "")
+            if checked_at[:10] == today and checked_at:
+                checked_today += 1
+            login = dict(patrol.get("login") or {})
+            conclusion = str(patrol.get("conclusion") or "")
+            rows.append(
+                {
+                    "name": str(account.get("username") or account.get("unique_id") or ""),
+                    "checkedDisplay": (
+                        datetime.fromisoformat(checked_at.replace("Z", "+00:00"))
+                        .astimezone()
+                        .strftime("%m-%d %H:%M")
+                        if checked_at
+                        else "从未检测"
+                    ),
+                    "conclusionLabel": {
+                        "ok": "正常",
+                        "incomplete": "数据不完整",
+                        "login_required": "未登录",
+                        "failed": "检测失败",
+                    }.get(conclusion, "未检测" if not conclusion else conclusion),
+                    "loginOk": login.get("ok"),
+                    "identity": str(login.get("identity") or ""),
+                    "label": account_login_view(account)["label"],
+                }
+            )
+        return {
+            "running": bool(task_run_lock_status().get("running")),
+            "total": len(rows),
+            "checkedToday": checked_today,
+            "accounts": rows,
+            "generatedAt": datetime.now().strftime("%H:%M:%S"),
+        }
+
+
     def build_login_alerts(accounts):
         """Accounts whose Douyin login is no longer usable.
 
@@ -2833,6 +2931,15 @@ def create_app():
         """
         alerts = []
         for account in accounts or []:
+            # 停用的账号本来就不参与发送，登录态异常也不该在顶部报警——
+            # 那只会天天挂着一条「请重新登录」的红条。
+            if not account.get("enabled", True):
+                continue
+            # 必须以「最终登录判定」为准：只要判定还是已登录，就不许挂红条。
+            # 这样不会再出现「明明已登录却提示请重新登录」的误报。
+            login_view = account_login_view(account)
+            if login_view.get("state") != "logged_out":
+                continue
             verification = dict(account.get("login_verification") or {})
             state = str(verification.get("state") or "")
             name = str(account.get("username") or "账号")
@@ -2872,6 +2979,8 @@ def create_app():
                 continue
             if not account.get("enabled", True):
                 # 停用的账号不发消息，掉登录也不该占用顶部位置
+                continue
+            if account_login_view(account).get("state") != "logged_out":
                 continue
             failure = dict(account.get("account_failure") or {})
             health = dict(account.get("account_health") or {})
@@ -2951,14 +3060,16 @@ def create_app():
         try:
             _summary = (context.get("detail_snapshot") or {}).get("summary") or {}
             _gp = context.get("group_ping_summary") or {}
-            _friends = max(
-                0,
-                int(_summary.get("total_targets") or 0)
-                - int(_summary.get("today_confirmed_targets") or 0),
-            )
-            # 群通道那 9 个目标已经算进 total_targets 里了，减掉避免重复计数
+            # 好友待补数 = 每个账号（不含群通道）的 目标数 − 今日已确认
+            _friends = 0
+            for _row in (context.get("detail_snapshot") or {}).get("accounts") or []:
+                if _row.get("group_rows"):
+                    continue
+                _total = int(_row.get("total_targets") or 0)
+                _done = len(_row.get("confirmed_targets") or [])
+                _friends += max(0, _total - _done)
             _groups = int(_gp.get("dueCount") or 0)
-            context["retry_friend_count"] = max(0, _friends - _groups)
+            context["retry_friend_count"] = _friends
             context["retry_group_count"] = _groups
         except Exception:  # noqa: BLE001
             context["retry_friend_count"] = 0
@@ -3638,6 +3749,36 @@ def create_app():
                 job["finishedAt"] = datetime.now().isoformat(timespec="seconds")
             _patrol_active.discard(normalized_id)
 
+    @app.get("/api/patrol/progress")
+    async def patrol_progress(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        path = Path(__file__).resolve().parents[2] / "state" / "patrol-progress.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            age = time.time() - path.stat().st_mtime
+        except (OSError, json.JSONDecodeError):
+            data, age = {"running": False}, 0
+        # 进程被强杀时来不及写 finished，文件会一直停在 running=true。
+        # 5 分钟没有更新就当成已结束（单账号正常不会超过 5 分钟），
+        # 前端据此收起进度条并刷新页面。
+        if data.get("running") and age > 300:
+            data = {
+                **data,
+                "running": False,
+                "stage": "finished",
+                "detail": "检测已结束（或中断）",
+            }
+        return JSONResponse(data)
+
+    @app.get("/api/patrol/status")
+    async def patrol_status(request: Request):
+        maybe_redirect = require_user(request)
+        if maybe_redirect:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        return JSONResponse(patrol_status_snapshot())
+
     @app.post("/ops/patrol")
     async def patrol_all_now(request: Request):
         """「登录检测」：后台跑一次全账号只读巡查（和每日 09:30 那次同一套逻辑）。
@@ -3935,7 +4076,9 @@ def create_app():
         return JSONResponse(
             {
                 "open": open_for_account,
-                "state": str(state.get("state") or "") if open_for_account else "",
+                "state": str(state.get("state") or ""),
+                # 失败原因要回传给前端，否则「打开浏览器」点了只会静默卡住
+                "reason": str(state.get("reason") or ""),
             }
         )
 

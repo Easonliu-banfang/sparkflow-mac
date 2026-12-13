@@ -221,6 +221,15 @@ def due_groups(state, names, cfg, force):
             continue
         if last.tzinfo is None:
             last = last.replace(tzinfo=timezone.utc)
+        if int(cfg["intervalDays"]) <= 1:
+            # 「1 天一次」按自然日算：昨天发过、今天还没发，就算到期。
+            # 用 24 小时精确间隔会出现「昨天 10:37 发过，今天 10:00 还不算到期」，
+            # 用户看到的就是"设了一天一次却没动"。
+            last_local = last.astimezone().date()
+            due_today = last_local != datetime.now().astimezone().date()
+            if due_today and not _within_cooldown(record, cooldown, now):
+                due.append(name)
+            continue
         if now - last >= interval and not _within_cooldown(record, cooldown, now):
             due.append(name)
     return due
